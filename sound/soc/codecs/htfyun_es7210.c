@@ -609,7 +609,7 @@ static int es7210_mute(int mute)
     return 0;
 }
 
-static int es7210_pcm_startup()
+static int es7210_pcm_startup(void)
 {
     if (resume_es7210 && es7210_init_reg == 0) {
         schedule_delayed_work(&resume_es7210->pcm_pop_work, msecs_to_jiffies(100));

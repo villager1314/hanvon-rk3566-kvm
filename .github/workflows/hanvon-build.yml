@@ -15,16 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - variant: baseline
-            ref: 3f784a7af3abfdd9b1ac76b16a85523f664da441
-          - variant: kvm
-            ref: 2e235464cf6a401afd11e58b1667c3e251958c1a
+        variant: [baseline, kvm]
     steps:
       - name: Check out kernel
         uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.ref }}
           persist-credentials: false
 
       - name: Install build tools
@@ -38,8 +33,12 @@ jobs:
           VARIANT: ${{ matrix.variant }}
         run: |
           set -euxo pipefail
-          args=(O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=+ HOSTCFLAGS=-fcommon)
+          args=(O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc LOCALVERSION=+ HOSTCFLAGS=-fcommon)
           make "${args[@]}" hanvon_rk3566_defconfig
+          if [[ "$VARIANT" == baseline ]]; then
+            scripts/config --file out/.config --disable KVM --disable VIRTUALIZATION
+          fi
+          make "${args[@]}" olddefconfig
           if [[ "$VARIANT" == kvm ]]; then
             grep -Fx 'CONFIG_VIRTUALIZATION=y' out/.config
             grep -Fx 'CONFIG_KVM=y' out/.config

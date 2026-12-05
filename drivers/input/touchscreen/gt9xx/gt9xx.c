@@ -2284,11 +2284,10 @@ static void fb_notify_resume_work(struct work_struct *work)
 static int gtp_fb_notifier_callback(struct notifier_block *noti,
 				    unsigned long event, void *data)
 {
-	struct fb_event *ev_data = data;
 	struct goodix_ts_data *ts = container_of(noti,
 			struct goodix_ts_data, notifier);
-	int *blank;
-	dev_info(&ts->client->dev, " %s,blank=%d event:%d disable:%d\n", __func__, blank,event,ts->irq_disabled);
+	dev_dbg(&ts->client->dev, "%s event:%lu disable:%d\n",
+		__func__, event, ts->irq_disabled);
 /*
 	if (ev_data && ev_data->data && event == FB_EVENT_BLANK && ts) {
 		blank = ev_data->data;
