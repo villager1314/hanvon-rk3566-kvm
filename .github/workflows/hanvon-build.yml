@@ -48,9 +48,12 @@ jobs:
           fi
           make "${args[@]}" -j"$(nproc)" Image modules
           test -s out/Module.symvers
+          test -s out/drivers/net/wireless/rockchip_wlan/rkwifi/bcmdhd/bcmdhd.ko
+          awk '$2 == "mem_sleep_current" || $2 == "pen_than_touch" || $2 == "g_uart2_ops"' \
+            out/Module.symvers > out/hanvon-emr-symbols.txt
           cp out/.config out/kernel.config
 
-      - name: Upload kernel and module ABI
+      - name: Upload kernel, Wi-Fi module and ABI data
         uses: actions/upload-artifact@v4
         with:
           name: hanvon-rk3566-${{ matrix.variant }}
@@ -59,3 +62,5 @@ jobs:
             out/arch/arm64/boot/Image
             out/Module.symvers
             out/kernel.config
+            out/drivers/net/wireless/rockchip_wlan/rkwifi/bcmdhd/bcmdhd.ko
+            out/hanvon-emr-symbols.txt

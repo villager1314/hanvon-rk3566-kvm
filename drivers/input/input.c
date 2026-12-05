@@ -37,6 +37,10 @@ MODULE_LICENSE("GPL");
 #define INPUT_FIRST_DYNAMIC_DEV		256
 static DEFINE_IDA(input_ida);
 
+/* Shared pen/touch state used by the Hanvon EMR module. */
+volatile int pen_than_touch;
+EXPORT_SYMBOL(pen_than_touch);
+
 static LIST_HEAD(input_dev_list);
 static LIST_HEAD(input_handler_list);
 
