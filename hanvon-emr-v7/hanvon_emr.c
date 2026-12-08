@@ -8,6 +8,7 @@
 #include <linux/platform_device.h>
 #include <linux/tty.h>
 #include <linux/tty_driver.h>
+#include <linux/tty_flip.h>
 
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
