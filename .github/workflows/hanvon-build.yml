@@ -27,6 +27,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu bison flex bc libssl-dev libelf-dev
 
+      - name: Apply Hanvon touch patch
+        run: git apply hanvon-emr-v7/gt9xx.patch
+
       - name: Configure and build
         shell: bash
         env:
@@ -47,6 +50,8 @@ jobs:
             ! grep -Fx 'CONFIG_KVM=y' out/.config
           fi
           make "${args[@]}" -j"$(nproc)" Image modules
+          make "${args[@]}" M="$PWD/hanvon-emr-v7" modules
+          test -s hanvon-emr-v7/hanvon_emr.ko
           test -s out/Module.symvers
           test -s out/drivers/net/wireless/rockchip_wlan/rkwifi/bcmdhd/bcmdhd.ko
           awk '$2 == "mem_sleep_current" || $2 == "pen_than_touch" || $2 == "g_uart2_ops"' \
@@ -64,3 +69,4 @@ jobs:
             out/kernel.config
             out/drivers/net/wireless/rockchip_wlan/rkwifi/bcmdhd/bcmdhd.ko
             out/hanvon-emr-symbols.txt
+            hanvon-emr-v7/hanvon_emr.ko
