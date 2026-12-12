@@ -1,0 +1,38 @@
+name: Build Hanvon perf probe
+on:
+  push:
+    branches: [kvm-module]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu bison flex bc libssl-dev libelf-dev kmod
+      - name: Prepare baseline and build external probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc LOCALVERSION=+ HOSTCFLAGS=-fcommon)
+          make "${args[@]}" hanvon_rk3566_defconfig
+          scripts/config --file out/.config --disable VIRTUALIZATION --disable KVM
+          make "${args[@]}" olddefconfig
+          grep -Fx '# CONFIG_VIRTUALIZATION is not set' out/.config
+          grep -Fx 'CONFIG_MODVERSIONS=y' out/.config
+          make "${args[@]}" -j"$(nproc)" Image modules >baseline.log 2>&1 || { tail -100 baseline.log; exit 1; }
+          test -s out/Module.symvers
+          make "${args[@]}" M="$PWD/tools/hanvon-perf-probe" modules
+          mkdir artifact
+          cp tools/hanvon-perf-probe/hanvon_perf_probe.ko artifact/
+          modinfo artifact/*.ko | tee artifact/modinfo.txt
+          modprobe --show-modversions artifact/*.ko > artifact/versions.txt
+          test -s artifact/versions.txt
+          aarch64-linux-gnu-readelf -h artifact/*.ko | grep AArch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hanvon-perf-probe
+          path: artifact/
+
