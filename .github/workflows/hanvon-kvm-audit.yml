@@ -1,0 +1,41 @@
+name: Hanvon KVM dependency audit
+on:
+  push:
+    branches: [hanvon-kvm-audit]
+    paths: ['.github/workflows/hanvon-kvm-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu bison flex bc libssl-dev libelf-dev
+      - name: Build ARM64 KVM objects and list imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc LOCALVERSION=+ HOSTCFLAGS=-fcommon)
+          make "${args[@]}" hanvon_rk3566_defconfig
+          grep -Fx 'CONFIG_KVM=y' out/.config
+          mkdir -p out/virt/kvm/arm/vgic
+          make "${args[@]}" -j"$(nproc)" arch/arm64/kvm/
+          archive=out/arch/arm64/kvm/built-in.a
+          mkdir -p audit
+          aarch64-linux-gnu-ar t "$archive" > audit/members.txt
+          grep -F 'kvm_main.o' audit/members.txt
+          grep -F 'hyp/' audit/members.txt
+          aarch64-linux-gnu-ld -r --whole-archive "$archive" --no-whole-archive -o audit/kvm-combined.o
+          aarch64-linux-gnu-nm -u audit/kvm-combined.o | awk '{print $NF}' | sort -u > audit/imports.txt
+          cat audit/imports.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hanvon-kvm-audit
+          path: audit/
+          if-no-files-found: error
+
