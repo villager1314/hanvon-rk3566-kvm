@@ -1,0 +1,56 @@
+name: Hanvon ARM64 timer probe
+on:
+  push:
+    branches: [kvm-module]
+    paths:
+      - 'tools/hanvon-timer-probe/**'
+      - '.github/workflows/hanvon-timer-probe.yml'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  timer:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48101135163
+          name: hanvon-rk3566-baseline
+          path: ${{ runner.temp }}/baseline
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu bison flex bc libssl-dev libelf-dev kmod
+      - name: Prepare headers and build only the timer probe
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/baseline"
+          args=(O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=+ HOSTCFLAGS=-fcommon)
+          mkdir out artifact
+          cp "$base/kernel.config" out/.config
+          make "${args[@]}" olddefconfig
+          grep -Fx 'CONFIG_MODVERSIONS=y' out/.config
+          grep -Fx '# CONFIG_VIRTUALIZATION is not set' out/.config
+          make "${args[@]}" -j"$(nproc)" modules_prepare
+          cp "$base/Module.symvers" out/Module.symvers
+          make "${args[@]}" M="$PWD/tools/hanvon-timer-probe" modules
+          cp tools/hanvon-timer-probe/hanvon_timer_probe.ko artifact/
+          ko=artifact/hanvon_timer_probe.ko
+          modinfo "$ko" | tee artifact/modinfo.txt
+          modprobe --show-modversions "$ko" | tee artifact/versions.txt
+          grep -w module_layout artifact/versions.txt
+          aarch64-linux-gnu-readelf -h "$ko" | grep AArch64
+          modinfo -F vermagic "$ko" | grep -F '4.19.193+ '
+          aarch64-linux-gnu-nm -u "$ko" | awk '{print $NF}' | sort -u > artifact/imports.txt
+          awk '{print $2}' artifact/versions.txt | sort -u > "$RUNNER_TEMP/versions"
+          comm -23 artifact/imports.txt "$RUNNER_TEMP/versions" > "$RUNNER_TEMP/missing"
+          if test -s "$RUNNER_TEMP/missing"; then cat "$RUNNER_TEMP/missing"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hanvon-timer-probe
+          path: artifact/

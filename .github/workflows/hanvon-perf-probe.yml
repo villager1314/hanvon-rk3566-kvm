@@ -2,6 +2,9 @@ name: Build Hanvon perf probe
 on:
   push:
     branches: [kvm-module]
+    paths:
+      - 'tools/hanvon-perf-probe/**'
+    # Avoid a full kernel build on unrelated changes.
 permissions:
   contents: read
 jobs:
