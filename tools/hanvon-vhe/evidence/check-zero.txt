@@ -1,0 +1,4 @@
+stock vs baseline Counter({'same': 11235, 'different': 208, 'absent': 4})
+imports 233 versions 234 version only {'module_layout'}
+extra imports not in original 18 []
+Counter({'match': 234})

@@ -11,5 +11,8 @@ python3 features.py
 python3 eagerfp.py
 python3 vhe.py
 python3 window.py
+python3 a55.py
+python3 final3.py
+python3 ram.py
 bash stock-build.sh
 diff -u expected.txt unresolved-stock.txt

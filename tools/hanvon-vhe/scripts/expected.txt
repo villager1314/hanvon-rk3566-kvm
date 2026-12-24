@@ -1,6 +1,0 @@
-arm64_enable_wa2_handling
-arm64_ssbd_callback_required
-mmu_notifier_register
-mmu_notifier_unregister
-read_sanitised_ftr_reg
-ssbd_state

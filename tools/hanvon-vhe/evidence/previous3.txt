@@ -1,0 +1,3 @@
+mmu_notifier_register
+mmu_notifier_unregister
+read_sanitised_ftr_reg

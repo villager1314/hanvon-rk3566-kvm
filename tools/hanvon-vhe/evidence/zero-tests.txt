@@ -1,0 +1,4 @@
+PASS simulated Stage-2 fault, revoke before lock, retry, permissions, logging and page choice
+PASS simulated VM RAM allocation, rollback, permission, bounds, owner, fault, revoke, refcounts
+PASS simulated feature matching, masked differences and immutable snapshot
+PASS simulated policy 512 cases, PM register failure, success and repeated cleanup

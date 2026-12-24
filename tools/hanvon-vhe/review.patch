@@ -1,0 +1,1247 @@
+--- a/port/v/kvm_main.c
++++ b/port/v/kvm_main.c
+@@ -344,34 +344,6 @@
+ 	return container_of(mn, struct kvm, mmu_notifier);
+ }
+ 
+-static void kvm_mmu_notifier_invalidate_range(struct mmu_notifier *mn,
+-					      struct mm_struct *mm,
+-					      unsigned long start, unsigned long end)
+-{
+-	struct kvm *kvm = mmu_notifier_to_kvm(mn);
+-	int idx;
+-
+-	idx = srcu_read_lock(&kvm->srcu);
+-	kvm_arch_mmu_notifier_invalidate_range(kvm, start, end);
+-	srcu_read_unlock(&kvm->srcu, idx);
+-}
+-
+-static void kvm_mmu_notifier_change_pte(struct mmu_notifier *mn,
+-					struct mm_struct *mm,
+-					unsigned long address,
+-					pte_t pte)
+-{
+-	struct kvm *kvm = mmu_notifier_to_kvm(mn);
+-	int idx;
+-
+-	idx = srcu_read_lock(&kvm->srcu);
+-	spin_lock(&kvm->mmu_lock);
+-	kvm->mmu_notifier_seq++;
+-	kvm_set_spte_hva(kvm, address, pte);
+-	spin_unlock(&kvm->mmu_lock);
+-	srcu_read_unlock(&kvm->srcu, idx);
+-}
+-
+ static int kvm_mmu_notifier_invalidate_range_start(struct mmu_notifier *mn,
+ 						    struct mm_struct *mm,
+ 						    unsigned long start,
+@@ -426,110 +398,10 @@
+ 	BUG_ON(kvm->mmu_notifier_count < 0);
+ }
+ 
+-static int kvm_mmu_notifier_clear_flush_young(struct mmu_notifier *mn,
+-					      struct mm_struct *mm,
+-					      unsigned long start,
+-					      unsigned long end)
+-{
+-	struct kvm *kvm = mmu_notifier_to_kvm(mn);
+-	int young, idx;
+-
+-	idx = srcu_read_lock(&kvm->srcu);
+-	spin_lock(&kvm->mmu_lock);
+-
+-	young = kvm_age_hva(kvm, start, end);
+-	if (young)
+-		kvm_flush_remote_tlbs(kvm);
+-
+-	spin_unlock(&kvm->mmu_lock);
+-	srcu_read_unlock(&kvm->srcu, idx);
+-
+-	return young;
+-}
+-
+-static int kvm_mmu_notifier_clear_young(struct mmu_notifier *mn,
+-					struct mm_struct *mm,
+-					unsigned long start,
+-					unsigned long end)
+-{
+-	struct kvm *kvm = mmu_notifier_to_kvm(mn);
+-	int young, idx;
+-
+-	idx = srcu_read_lock(&kvm->srcu);
+-	spin_lock(&kvm->mmu_lock);
+-	/*
+-	 * Even though we do not flush TLB, this will still adversely
+-	 * affect performance on pre-Haswell Intel EPT, where there is
+-	 * no EPT Access Bit to clear so that we have to tear down EPT
+-	 * tables instead. If we find this unacceptable, we can always
+-	 * add a parameter to kvm_age_hva so that it effectively doesn't
+-	 * do anything on clear_young.
+-	 *
+-	 * Also note that currently we never issue secondary TLB flushes
+-	 * from clear_young, leaving this job up to the regular system
+-	 * cadence. If we find this inaccurate, we might come up with a
+-	 * more sophisticated heuristic later.
+-	 */
+-	young = kvm_age_hva(kvm, start, end);
+-	spin_unlock(&kvm->mmu_lock);
+-	srcu_read_unlock(&kvm->srcu, idx);
+-
+-	return young;
+-}
+-
+-static int kvm_mmu_notifier_test_young(struct mmu_notifier *mn,
+-				       struct mm_struct *mm,
+-				       unsigned long address)
+-{
+-	struct kvm *kvm = mmu_notifier_to_kvm(mn);
+-	int young, idx;
+-
+-	idx = srcu_read_lock(&kvm->srcu);
+-	spin_lock(&kvm->mmu_lock);
+-	young = kvm_test_age_hva(kvm, address);
+-	spin_unlock(&kvm->mmu_lock);
+-	srcu_read_unlock(&kvm->srcu, idx);
+-
+-	return young;
+-}
+-
+-static void kvm_mmu_notifier_release(struct mmu_notifier *mn,
+-				     struct mm_struct *mm)
+-{
+-	struct kvm *kvm = mmu_notifier_to_kvm(mn);
+-	int idx;
+-
+-	idx = srcu_read_lock(&kvm->srcu);
+-	kvm_arch_flush_shadow_all(kvm);
+-	srcu_read_unlock(&kvm->srcu, idx);
+-}
+-
+-static const struct mmu_notifier_ops kvm_mmu_notifier_ops = {
+-	.flags			= MMU_INVALIDATE_DOES_NOT_BLOCK,
+-	.invalidate_range	= kvm_mmu_notifier_invalidate_range,
+-	.invalidate_range_start	= kvm_mmu_notifier_invalidate_range_start,
+-	.invalidate_range_end	= kvm_mmu_notifier_invalidate_range_end,
+-	.clear_flush_young	= kvm_mmu_notifier_clear_flush_young,
+-	.clear_young		= kvm_mmu_notifier_clear_young,
+-	.test_young		= kvm_mmu_notifier_test_young,
+-	.change_pte		= kvm_mmu_notifier_change_pte,
+-	.release		= kvm_mmu_notifier_release,
+-};
+-
+-static int kvm_init_mmu_notifier(struct kvm *kvm)
+-{
+-	kvm->mmu_notifier.ops = &kvm_mmu_notifier_ops;
+-	return mmu_notifier_register(&kvm->mmu_notifier, current->mm);
+-}
+-
+-#else  /* !(CONFIG_MMU_NOTIFIER && KVM_ARCH_WANT_MMU_NOTIFIER) */
+-
+-static int kvm_init_mmu_notifier(struct kvm *kvm)
+-{
+-	return 0;
+-}
+-
+-#endif /* CONFIG_MMU_NOTIFIER && KVM_ARCH_WANT_MMU_NOTIFIER */
++#include "rk_ram.inc"
++#else
++#error Private RAM requires the KVM invalidation fields
++#endif
+ 
+ static struct kvm_memslots *kvm_alloc_memslots(void)
+ {
+@@ -672,7 +544,7 @@
+ 
+ 	r = hardware_enable_all();
+ 	if (r)
+-		goto out_err_no_disable;
++		goto out_err_arch;
+ 
+ #ifdef CONFIG_HAVE_KVM_IRQFD
+ 	INIT_HLIST_HEAD(&kvm->irq_ack_notifier_list);
+@@ -705,10 +577,6 @@
+ 			goto out_err_no_mmu_notifier;
+ 	}
+ 
+-	r = kvm_init_mmu_notifier(kvm);
+-	if (r)
+-		goto out_err_no_mmu_notifier;
+-
+ 	r = kvm_arch_post_init_vm(kvm);
+ 	if (r)
+ 		goto out_err;
+@@ -721,16 +589,15 @@
+ 	return kvm;
+ 
+ out_err:
+-#if defined(PORT_KVM) && defined(KVM_ARCH_WANT_MMU_NOTIFIER)
+-	if (kvm->mmu_notifier.ops)
+-		mmu_notifier_unregister(&kvm->mmu_notifier, current->mm);
+-#endif
+ out_err_no_mmu_notifier:
+ 	cleanup_srcu_struct(&kvm->irq_srcu);
+ out_err_no_irq_srcu:
+ 	cleanup_srcu_struct(&kvm->srcu);
+ out_err_no_srcu:
+ 	hardware_disable_all();
++out_err_arch:
++	kvm_arch_flush_shadow_all(kvm);
++	kvm_arch_destroy_vm(kvm);
+ out_err_no_disable:
+ 	refcount_set(&kvm->users_count, 0);
+ 	for (i = 0; i < KVM_NR_BUSES; i++)
+@@ -779,11 +646,7 @@
+ 		kvm->buses[i] = NULL;
+ 	}
+ 	kvm_coalesced_mmio_free(kvm);
+-#if defined(PORT_KVM) && defined(KVM_ARCH_WANT_MMU_NOTIFIER)
+-	mmu_notifier_unregister(&kvm->mmu_notifier, kvm->mm);
+-#else
+ 	kvm_arch_flush_shadow_all(kvm);
+-#endif
+ 	kvm_arch_destroy_vm(kvm);
+ 	kvm_destroy_devices(kvm);
+ 	for (i = 0; i < KVM_ADDRESS_SPACE_NUM; i++)
+@@ -1090,6 +953,7 @@
+ 	/* actual memory is freed via old in kvm_free_memslot below */
+ 	if (change == KVM_MR_DELETE) {
+ 		new.dirty_bitmap = NULL;
++		new.rk_ram = NULL;
+ 		memset(&new.arch, 0, sizeof(new.arch));
+ 	}
+ 
+@@ -1310,7 +1174,8 @@
+ static unsigned long __gfn_to_hva_many(struct kvm_memory_slot *slot, gfn_t gfn,
+ 				       gfn_t *nr_pages, bool write)
+ {
+-	if (!slot || slot->flags & KVM_MEMSLOT_INVALID)
++	if (!slot || slot->flags & KVM_MEMSLOT_INVALID || !slot->rk_ram ||
++	    READ_ONCE(slot->rk_ram->revoked))
+ 		return KVM_HVA_ERR_BAD;
+ 
+ 	if (memslot_is_readonly(slot) && write)
+@@ -3394,6 +3259,7 @@
+ #endif
+ 
+ static struct file_operations kvm_vm_fops = {
++	.mmap = rk_mmap,
+ 	.release        = kvm_vm_release,
+ 	.unlocked_ioctl = kvm_vm_ioctl,
+ 	.llseek		= noop_llseek,
+--- a/port/v/arm/arm.c
++++ b/port/v/arm/arm.c
+@@ -366,6 +366,7 @@
+ /* Called on the target CPU with migration disabled. No firmware WA2
+  * emulation: admit only the observed A55 revision with hardware SSBS.
+  */
++#include "rk_ftr.h"
+ static bool rk_vhe_cpu_ok(void)
+ {
+ 	unsigned int ssbs;
+@@ -1339,7 +1340,7 @@
+ 
+ static void _kvm_arch_hardware_enable(void *discard)
+ {
+-	if (WARN_ON_ONCE(!rk_vhe_cpu_ok()))
++	if (WARN_ON_ONCE(!rk_vhe_cpu_ok() || !rk_ftr_match(false)))
+ 		return;
+ 	if (!__this_cpu_read(kvm_arm_hardware_enabled)) {
+ 		cpu_hyp_reinit();
+@@ -1349,7 +1350,7 @@
+ 
+ int kvm_arch_hardware_enable(void)
+ {
+-	if (!rk_vhe_cpu_ok())
++	if (!rk_vhe_cpu_ok() || !rk_ftr_match(false))
+ 		return -ENODEV;
+ 	_kvm_arch_hardware_enable(NULL);
+ 	return 0;
+@@ -1383,7 +1384,7 @@
+ 		return NOTIFY_OK;
+ 	case CPU_PM_ENTER_FAILED:
+ 	case CPU_PM_EXIT:
+-		if (!rk_vhe_cpu_ok()) {
++		if (!rk_vhe_cpu_ok() || !rk_ftr_match(false)) {
+ 			__this_cpu_write(kvm_arm_hardware_enabled, 0);
+ 			return NOTIFY_OK;
+ 		}
+@@ -1486,9 +1487,35 @@
+ 	return err;
+ }
+ 
+-static void check_kvm_target_cpu(void *ret)
+-{
+-	*(int *)ret = rk_vhe_cpu_ok() ? kvm_target_cpu() : -ENODEV;
++struct rk_probe { bool first; int result; };
++static void check_kvm_target_cpu(void *data)
++{
++	struct rk_probe *p = data;
++	p->result = rk_vhe_cpu_ok() && rk_ftr_match(p->first) ?
++		kvm_target_cpu() : -ENODEV;
++}
++
++static int rk_check_cpus(void)
++{
++	struct rk_probe p = { .first = true };
++	int cpu, err = -ENODEV;
++
++	cpus_read_lock();
++	if (num_online_cpus() != 4 || !cpumask_equal(cpu_online_mask, cpu_possible_mask))
++		goto done;
++	for_each_online_cpu(cpu) {
++		err = smp_call_function_single(cpu, check_kvm_target_cpu, &p, 1);
++		if (err)
++			break;
++		if (p.result < 0) {
++			err = p.result;
++			break;
++		}
++		p.first = false;
++	}
++done:
++	cpus_read_unlock();
++	return err;
+ }
+ 
+ struct kvm_vcpu *kvm_mpidr_to_vcpu(struct kvm *kvm, unsigned long mpidr)
+@@ -1511,8 +1538,6 @@
+ int kvm_arch_init(void *opaque)
+ {
+ 	int err;
+-	int ret, cpu;
+-	
+ 
+ 	if (!is_kernel_in_hyp_mode() || !has_vhe()) {
+ 		kvm_info("HYP mode not available\n");
+@@ -1528,15 +1553,9 @@
+ 		return -ENODEV;
+ 	}
+ 
+-	for_each_online_cpu(cpu) {
+-		err = smp_call_function_single(cpu, check_kvm_target_cpu, &ret, 1);
+-		if (err)
+-			return err;
+-		if (ret < 0) {
+-			kvm_err("Error, CPU %d not supported!\n", cpu);
+-			return -ENODEV;
+-		}
+-	}
++	err = rk_check_cpus();
++	if (err)
++		return err;
+ 
+ 	err = init_common_resources();
+ 	if (err)
+--- a/port/v/arm/mmu.c
++++ b/port/v/arm/mmu.c
+@@ -1042,53 +1042,6 @@
+ 	return stage2_pmd_offset(pud, addr);
+ }
+ 
+-static int stage2_set_pmd_huge(struct kvm *kvm, struct kvm_mmu_memory_cache
+-			       *cache, phys_addr_t addr, const pmd_t *new_pmd)
+-{
+-	pmd_t *pmd, old_pmd;
+-
+-	pmd = stage2_get_pmd(kvm, cache, addr);
+-	VM_BUG_ON(!pmd);
+-
+-	old_pmd = *pmd;
+-	if (pmd_present(old_pmd)) {
+-		/*
+-		 * Multiple vcpus faulting on the same PMD entry, can
+-		 * lead to them sequentially updating the PMD with the
+-		 * same value. Following the break-before-make
+-		 * (pmd_clear() followed by tlb_flush()) process can
+-		 * hinder forward progress due to refaults generated
+-		 * on missing translations.
+-		 *
+-		 * Skip updating the page table if the entry is
+-		 * unchanged.
+-		 */
+-		if (pmd_val(old_pmd) == pmd_val(*new_pmd))
+-			return 0;
+-
+-		/*
+-		 * Mapping in huge pages should only happen through a
+-		 * fault.  If a page is merged into a transparent huge
+-		 * page, the individual subpages of that huge page
+-		 * should be unmapped through MMU notifiers before we
+-		 * get here.
+-		 *
+-		 * Merging of CompoundPages is not supported; they
+-		 * should become splitting first, unmapped, merged,
+-		 * and mapped back in on-demand.
+-		 */
+-		VM_BUG_ON(pmd_pfn(old_pmd) != pmd_pfn(*new_pmd));
+-
+-		pmd_clear(pmd);
+-		kvm_tlb_flush_vmid_ipa(kvm, addr);
+-	} else {
+-		get_page(virt_to_page(pmd));
+-	}
+-
+-	kvm_set_pmd(pmd, *new_pmd);
+-	return 0;
+-}
+-
+ static bool stage2_is_exec(struct kvm *kvm, phys_addr_t addr)
+ {
+ 	pmd_t *pmdp;
+@@ -1230,53 +1183,6 @@
+ out:
+ 	mmu_free_memory_cache(&cache);
+ 	return ret;
+-}
+-
+-static bool transparent_hugepage_adjust(kvm_pfn_t *pfnp, phys_addr_t *ipap)
+-{
+-	kvm_pfn_t pfn = *pfnp;
+-	gfn_t gfn = *ipap >> PAGE_SHIFT;
+-	struct page *page = pfn_to_page(pfn);
+-
+-	/*
+-	 * PageTransCompoungMap() returns true for THP and
+-	 * hugetlbfs. Make sure the adjustment is done only for THP
+-	 * pages.
+-	 */
+-	if (!PageHuge(page) && PageTransCompoundMap(page)) {
+-		unsigned long mask;
+-		/*
+-		 * The address we faulted on is backed by a transparent huge
+-		 * page.  However, because we map the compound huge page and
+-		 * not the individual tail page, we need to transfer the
+-		 * refcount to the head page.  We have to be careful that the
+-		 * THP doesn't start to split while we are adjusting the
+-		 * refcounts.
+-		 *
+-		 * We are sure this doesn't happen, because mmu_notifier_retry
+-		 * was successful and we are holding the mmu_lock, so if this
+-		 * THP is trying to split, it will be blocked in the mmu
+-		 * notifier before touching any of the pages, specifically
+-		 * before being able to call __split_huge_page_refcount().
+-		 *
+-		 * We can therefore safely transfer the refcount from PG_tail
+-		 * to PG_head and switch the pfn from a tail page to the head
+-		 * page accordingly.
+-		 */
+-		mask = PTRS_PER_PMD - 1;
+-		VM_BUG_ON((gfn & mask) != (pfn & mask));
+-		if (pfn & mask) {
+-			*ipap &= PMD_MASK;
+-			kvm_release_pfn_clean(pfn);
+-			pfn &= ~mask;
+-			kvm_get_pfn(pfn);
+-			*pfnp = pfn;
+-		}
+-
+-		return true;
+-	}
+-
+-	return false;
+ }
+ 
+ static bool kvm_is_write_fault(struct kvm_vcpu *vcpu)
+@@ -1462,36 +1368,20 @@
+ 	__invalidate_icache_guest_page(pfn, size);
+ }
+ 
+-static void kvm_send_hwpoison_signal(unsigned long address,
+-				     struct vm_area_struct *vma)
+-{
+-	siginfo_t info;
+-
+-	clear_siginfo(&info);
+-	info.si_signo   = SIGBUS;
+-	info.si_errno   = 0;
+-	info.si_code    = BUS_MCEERR_AR;
+-	info.si_addr    = (void __user *)address;
+-
+-	if (is_vm_hugetlb_page(vma))
+-		info.si_addr_lsb = huge_page_shift(hstate_vma(vma));
+-	else
+-		info.si_addr_lsb = PAGE_SHIFT;
+-
+-	send_sig_info(SIGBUS, &info, current);
+-}
++#include "rk_ram.h"
+ 
+ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
+ 			  struct kvm_memory_slot *memslot, unsigned long hva,
+ 			  unsigned long fault_status)
+ {
+ 	int ret;
+-	bool write_fault, exec_fault, writable, hugetlb = false, force_pte = false;
++	bool write_fault, exec_fault, writable;
++	struct rk_ram *ram = memslot->rk_ram;
++	unsigned long index;
+ 	unsigned long mmu_seq;
+ 	gfn_t gfn = fault_ipa >> PAGE_SHIFT;
+ 	struct kvm *kvm = vcpu->kvm;
+ 	struct kvm_mmu_memory_cache *memcache = &vcpu->arch.mmu_page_cache;
+-	struct vm_area_struct *vma;
+ 	kvm_pfn_t pfn;
+ 	pgprot_t mem_type = PAGE_S2;
+ 	bool logging_active = memslot_is_logging(memslot);
+@@ -1506,33 +1396,16 @@
+ 		return -EFAULT;
+ 	}
+ 
+-	/* Let's check if we will get back a huge page backed by hugetlbfs */
+-	down_read(&current->mm->mmap_sem);
+-	vma = find_vma_intersection(current->mm, hva, hva + 1);
+-	if (unlikely(!vma)) {
+-		kvm_err("Failed to find VMA for hva 0x%lx\n", hva);
+-		up_read(&current->mm->mmap_sem);
++	/* memslot SRCU pins ram. Never translate a recycled HVA via GUP. */
++	if (!ram || ram->owner != kvm || hva < ram->start || hva >= ram->end ||
++	    READ_ONCE(ram->revoked))
+ 		return -EFAULT;
+-	}
+-
+-	if (vma_kernel_pagesize(vma) == PMD_SIZE && !logging_active) {
+-		hugetlb = true;
+-		gfn = (fault_ipa & PMD_MASK) >> PAGE_SHIFT;
+-	} else {
+-		/*
+-		 * Pages belonging to memslots that don't have the same
+-		 * alignment for userspace and IPA cannot be mapped using
+-		 * block descriptors even if the pages belong to a THP for
+-		 * the process, because the stage-2 block descriptor will
+-		 * cover more than a single THP and we loose atomicity for
+-		 * unmapping, updates, and splits of the THP or other pages
+-		 * in the stage-2 block range.
+-		 */
+-		if ((memslot->userspace_addr & ~PMD_MASK) !=
+-		    ((memslot->base_gfn << PAGE_SHIFT) & ~PMD_MASK))
+-			force_pte = true;
+-	}
+-	up_read(&current->mm->mmap_sem);
++	index = (hva - ram->start) >> PAGE_SHIFT;
++	if (index >= ram->count || PageHWPoison(ram->pages[index]))
++		return -EFAULT;
++	writable = !(memslot->flags & KVM_MEM_READONLY);
++	if (write_fault && !writable)
++		return -EFAULT;
+ 
+ 	/* We need minimum second+third level pages */
+ 	ret = mmu_topup_memory_cache(memcache, KVM_MMU_CACHE_MIN_PAGES,
+@@ -1540,36 +1413,10 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	mmu_seq = vcpu->kvm->mmu_notifier_seq;
+-	/*
+-	 * Ensure the read of mmu_notifier_seq happens before we call
+-	 * gfn_to_pfn_prot (which calls get_user_pages), so that we don't risk
+-	 * the page we just got a reference to gets unmapped before we have a
+-	 * chance to grab the mmu_lock, which ensure that if the page gets
+-	 * unmapped afterwards, the call to kvm_unmap_hva will take it away
+-	 * from us again properly. This smp_rmb() interacts with the smp_wmb()
+-	 * in kvm_mmu_notifier_invalidate_<page|range_end>.
+-	 */
++	mmu_seq = READ_ONCE(kvm->mmu_notifier_seq);
+ 	smp_rmb();
+-
+-	pfn = gfn_to_pfn_prot(kvm, gfn, write_fault, &writable);
+-	if (pfn == KVM_PFN_ERR_HWPOISON) {
+-		kvm_send_hwpoison_signal(hva, vma);
+-		return 0;
+-	}
+-	if (is_error_noslot_pfn(pfn))
+-		return -EFAULT;
+-
+-	if (kvm_is_device_pfn(pfn)) {
+-		mem_type = PAGE_S2_DEVICE;
+-		flags |= KVM_S2PTE_FLAG_IS_IOMAP;
+-	} else if (logging_active) {
+-		/*
+-		 * Faults on pages in a memslot with logging enabled
+-		 * should not be mapped with huge pages (it introduces churn
+-		 * and performance degradation), so force a pte mapping.
+-		 */
+-		force_pte = true;
++	pfn = page_to_pfn(ram->pages[index]);
++	if (logging_active) {
+ 		flags |= KVM_S2_FLAG_LOGGING_ACTIVE;
+ 
+ 		/*
+@@ -1581,39 +1428,18 @@
+ 	}
+ 
+ 	spin_lock(&kvm->mmu_lock);
++	if (READ_ONCE(ram->revoked)) {
++		ret = -EFAULT;
++		goto out_unlock;
++	}
+ 	if (mmu_notifier_retry(kvm, mmu_seq))
+ 		goto out_unlock;
+-
+-	if (!hugetlb && !force_pte)
+-		hugetlb = transparent_hugepage_adjust(&pfn, &fault_ipa);
+-
+-	if (hugetlb) {
+-		pmd_t new_pmd = pfn_pmd(pfn, mem_type);
+-		new_pmd = pmd_mkhuge(new_pmd);
+-		if (writable) {
+-			new_pmd = kvm_s2pmd_mkwrite(new_pmd);
+-			kvm_set_pfn_dirty(pfn);
+-		}
+-
+-		if (fault_status != FSC_PERM)
+-			clean_dcache_guest_page(pfn, PMD_SIZE);
+-
+-		if (exec_fault) {
+-			new_pmd = kvm_s2pmd_mkexec(new_pmd);
+-			invalidate_icache_guest_page(pfn, PMD_SIZE);
+-		} else if (fault_status == FSC_PERM) {
+-			/* Preserve execute if XN was already cleared */
+-			if (stage2_is_exec(kvm, fault_ipa))
+-				new_pmd = kvm_s2pmd_mkexec(new_pmd);
+-		}
+-
+-		ret = stage2_set_pmd_huge(kvm, memcache, fault_ipa, &new_pmd);
+-	} else {
++	{
+ 		pte_t new_pte = pfn_pte(pfn, mem_type);
+ 
+ 		if (writable) {
+ 			new_pte = kvm_s2pte_mkwrite(new_pte);
+-			kvm_set_pfn_dirty(pfn);
++			/* Kernel-owned RAM is never written back as a file. */
+ 			mark_page_dirty(kvm, gfn);
+ 		}
+ 
+@@ -1634,8 +1460,6 @@
+ 
+ out_unlock:
+ 	spin_unlock(&kvm->mmu_lock);
+-	kvm_set_pfn_accessed(pfn);
+-	kvm_release_pfn_clean(pfn);
+ 	return ret;
+ }
+ 
+@@ -1742,6 +1566,10 @@
+ 
+ 	gfn = fault_ipa >> PAGE_SHIFT;
+ 	memslot = gfn_to_memslot(vcpu->kvm, gfn);
++	if (memslot && memslot->rk_ram && READ_ONCE(memslot->rk_ram->revoked)) {
++		ret = -EFAULT;
++		goto out_unlock;
++	}
+ 	hva = gfn_to_hva_memslot_prot(memslot, gfn, &writable);
+ 	write_fault = kvm_is_write_fault(vcpu);
+ 	if (kvm_is_error_hva(hva) || (write_fault && !writable)) {
+@@ -1974,98 +1802,29 @@
+ 				   const struct kvm_userspace_memory_region *mem,
+ 				   enum kvm_mr_change change)
+ {
+-	hva_t hva = mem->userspace_addr;
+-	hva_t reg_end = hva + mem->memory_size;
+-	bool writable = !(mem->flags & KVM_MEM_READONLY);
+-	int ret = 0;
+-
+-	if (change != KVM_MR_CREATE && change != KVM_MR_MOVE &&
+-			change != KVM_MR_FLAGS_ONLY)
++	int ret;
++
++	if (change == KVM_MR_DELETE)
+ 		return 0;
+-
+-	/*
+-	 * Prevent userspace from creating a memory region outside of the IPA
+-	 * space addressable by the KVM guest IPA space.
+-	 */
+-	if (memslot->base_gfn + memslot->npages >
++	if (current->mm != kvm->mm || memslot->base_gfn + memslot->npages >
+ 	    (KVM_PHYS_SIZE >> PAGE_SHIFT))
+-		return -EFAULT;
+-
+-	down_read(&current->mm->mmap_sem);
+-	/*
+-	 * A memory region could potentially cover multiple VMAs, and any holes
+-	 * between them, so iterate over all of them to find out if we can map
+-	 * any of them right now.
+-	 *
+-	 *     +--------------------------------------------+
+-	 * +---------------+----------------+   +----------------+
+-	 * |   : VMA 1     |      VMA 2     |   |    VMA 3  :    |
+-	 * +---------------+----------------+   +----------------+
+-	 *     |               memory region                |
+-	 *     +--------------------------------------------+
+-	 */
+-	do {
+-		struct vm_area_struct *vma = find_vma(current->mm, hva);
+-		hva_t vm_start, vm_end;
+-
+-		if (!vma || vma->vm_start >= reg_end)
+-			break;
+-
+-		/*
+-		 * Mapping a read-only VMA is only allowed if the
+-		 * memory region is configured as read-only.
+-		 */
+-		if (writable && !(vma->vm_flags & VM_WRITE)) {
+-			ret = -EPERM;
+-			break;
+-		}
+-
+-		/*
+-		 * Take the intersection of this VMA with the memory region
+-		 */
+-		vm_start = max(hva, vma->vm_start);
+-		vm_end = min(reg_end, vma->vm_end);
+-
+-		if (vma->vm_flags & VM_PFNMAP) {
+-			gpa_t gpa = mem->guest_phys_addr +
+-				    (vm_start - mem->userspace_addr);
+-			phys_addr_t pa;
+-
+-			pa = (phys_addr_t)vma->vm_pgoff << PAGE_SHIFT;
+-			pa += vm_start - vma->vm_start;
+-
+-			/* IO region dirty page logging not allowed */
+-			if (memslot->flags & KVM_MEM_LOG_DIRTY_PAGES) {
+-				ret = -EINVAL;
+-				goto out;
+-			}
+-
+-			ret = kvm_phys_addr_ioremap(kvm, gpa, pa,
+-						    vm_end - vm_start,
+-						    writable);
+-			if (ret)
+-				break;
+-		}
+-		hva = vm_end;
+-	} while (hva < reg_end);
+-
+-	if (change == KVM_MR_FLAGS_ONLY)
+-		goto out;
+-
+-	spin_lock(&kvm->mmu_lock);
+-	if (ret)
+-		unmap_stage2_range(kvm, mem->guest_phys_addr, mem->memory_size);
+-	else
++		return -EINVAL;
++	down_read(&kvm->mm->mmap_sem);
++	ret = rk_bind(kvm, memslot);
++	if (!ret && change != KVM_MR_FLAGS_ONLY) {
++		spin_lock(&kvm->mmu_lock);
+ 		stage2_flush_memslot(kvm, memslot);
+-	spin_unlock(&kvm->mmu_lock);
+-out:
+-	up_read(&current->mm->mmap_sem);
++		spin_unlock(&kvm->mmu_lock);
++	}
++	up_read(&kvm->mm->mmap_sem);
+ 	return ret;
+ }
+ 
+ void kvm_arch_free_memslot(struct kvm *kvm, struct kvm_memory_slot *free,
+ 			   struct kvm_memory_slot *dont)
+ {
++	if (!dont || free->rk_ram != dont->rk_ram)
++		rk_put(free->rk_ram);
+ }
+ 
+ int kvm_arch_create_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
+--- a/port/Makefile
++++ b/port/Makefile
+@@ -58,3 +58,6 @@
+ kvm-y += local_helpers.o
+ kvm-y += sve_local.o
+ kvm-y += rkhost.o
++
++kvm-y += rk_ftr.o
++ccflags-y += -Dread_sanitised_ftr_reg=rk_read_ftr
+--- /dev/null
++++ b/port/rk_ftr.c
+@@ -0,0 +1,306 @@
++/*
++ * Contains CPU feature definitions
++ *
++ * Copyright (C) 2015 ARM Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#include <linux/cpu.h>
++#include <linux/mm.h>
++#include <asm/cpufeature.h>
++#include <asm/sysreg.h>
++#include <asm/processor.h>
++#include <asm/mmu_context.h>
++#include "rk_ftr.h"
++#define __ARM64_FTR_BITS(SIGNED, VISIBLE, STRICT, TYPE, SHIFT, WIDTH, SAFE_VAL) \
++	{						\
++		.sign = SIGNED,				\
++		.visible = VISIBLE,			\
++		.strict = STRICT,			\
++		.type = TYPE,				\
++		.shift = SHIFT,				\
++		.width = WIDTH,				\
++		.safe_val = SAFE_VAL,			\
++	}
++
++/* Define a feature with unsigned values */
++#define ARM64_FTR_BITS(VISIBLE, STRICT, TYPE, SHIFT, WIDTH, SAFE_VAL) \
++	__ARM64_FTR_BITS(FTR_UNSIGNED, VISIBLE, STRICT, TYPE, SHIFT, WIDTH, SAFE_VAL)
++
++/* Define a feature with a signed value */
++#define S_ARM64_FTR_BITS(VISIBLE, STRICT, TYPE, SHIFT, WIDTH, SAFE_VAL) \
++	__ARM64_FTR_BITS(FTR_SIGNED, VISIBLE, STRICT, TYPE, SHIFT, WIDTH, SAFE_VAL)
++
++#define ARM64_FTR_END					\
++	{						\
++		.width = 0,				\
++	}
++
++static const struct arm64_ftr_bits ftr_generic_32bits[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 28, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 24, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 20, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 16, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 12, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 8, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 4, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 0, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64dfr0[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_EXACT, 36, 28, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64DFR0_PMSVER_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64DFR0_CTX_CMPS_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64DFR0_WRPS_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64DFR0_BRPS_SHIFT, 4, 0),
++	/*
++	 * We can instantiate multiple PMU instances with different levels
++	 * of support.
++	 */
++	S_ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_EXACT, ID_AA64DFR0_PMUVER_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_EXACT, ID_AA64DFR0_DEBUGVER_SHIFT, 4, 0x6),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64isar0[] = {
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_TS_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_FHM_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_DP_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_SM4_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_SM3_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_SHA3_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_RDM_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_ATOMICS_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_CRC32_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_SHA2_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_SHA1_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR0_AES_SHIFT, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64isar1[] = {
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR1_LRCPC_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR1_FCMA_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR1_JSCVT_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64ISAR1_DPB_SHIFT, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64mmfr0[] = {
++	/*
++	 * We already refuse to boot CPUs that don't support our configured
++	 * page size, so we can only detect mismatches for a page size other
++	 * than the one we're currently using. Unfortunately, SoCs like this
++	 * exist in the wild so, even though we don't like it, we'll have to go
++	 * along with it and treat them as non-strict.
++	 */
++	S_ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_TGRAN4_SHIFT, 4, ID_AA64MMFR0_TGRAN4_NI),
++	S_ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_TGRAN64_SHIFT, 4, ID_AA64MMFR0_TGRAN64_NI),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_TGRAN16_SHIFT, 4, ID_AA64MMFR0_TGRAN16_NI),
++
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_BIGENDEL0_SHIFT, 4, 0),
++	/* Linux shouldn't care about secure memory */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_SNSMEM_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_BIGENDEL_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_ASID_SHIFT, 4, 0),
++	/*
++	 * Differing PARange is fine as long as all peripherals and memory are mapped
++	 * within the minimum PARange of all CPUs
++	 */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64MMFR0_PARANGE_SHIFT, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64mmfr1[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR1_PAN_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR1_LOR_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR1_HPD_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR1_VHE_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR1_VMIDBITS_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR1_HADBS_SHIFT, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64mmfr2[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR2_FWB_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR2_AT_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR2_LVA_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR2_IESB_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR2_LSM_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR2_UAO_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64MMFR2_CNP_SHIFT, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64pfr0[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64PFR0_CSV3_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64PFR0_CSV2_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64PFR0_DIT_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_VISIBLE_IF_IS_ENABLED(CONFIG_ARM64_SVE),
++				   FTR_STRICT, FTR_LOWER_SAFE, ID_AA64PFR0_SVE_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64PFR0_RAS_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64PFR0_GIC_SHIFT, 4, 0),
++	S_ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64PFR0_ASIMD_SHIFT, 4, ID_AA64PFR0_ASIMD_NI),
++	S_ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64PFR0_FP_SHIFT, 4, ID_AA64PFR0_FP_NI),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64PFR0_EL3_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64PFR0_EL2_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64PFR0_EL1_SHIFT, 4, ID_AA64PFR0_EL1_64BIT_ONLY),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, ID_AA64PFR0_EL0_SHIFT, 4, ID_AA64PFR0_EL0_64BIT_ONLY),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_aa64pfr1[] = {
++	ARM64_FTR_BITS(FTR_VISIBLE, FTR_STRICT, FTR_LOWER_SAFE, ID_AA64PFR1_SSBS_SHIFT, 4, ID_AA64PFR1_SSBS_PSTATE_NI),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_dfr0[] = {
++	/* [31:28] TraceFilt */
++	S_ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 24, 4, 0xf),	/* PerfMon */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 20, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 16, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 12, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 8, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 4, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 0, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_isar5[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_ISAR5_RDM_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_ISAR5_CRC32_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_ISAR5_SHA2_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_ISAR5_SHA1_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_ISAR5_AES_SHIFT, 4, 0),
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, ID_ISAR5_SEVL_SHIFT, 4, 0),
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_mmfr0[] = {
++	S_ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 28, 4, 0xf),	/* InnerShr */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 24, 4, 0),	/* FCSE */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_NONSTRICT, FTR_LOWER_SAFE, 20, 4, 0),	/* AuxReg */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 16, 4, 0),	/* TCM */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 12, 4, 0),	/* ShareLvl */
++	S_ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 8, 4, 0xf),	/* OuterShr */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 4, 4, 0),	/* PMSA */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 0, 4, 0),	/* VMSA */
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_mmfr4[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 4, 4, 0),	/* ac2 */
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_id_pfr0[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 12, 4, 0),		/* State3 */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 8, 4, 0),		/* State2 */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 4, 4, 0),		/* State1 */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 0, 4, 0),		/* State0 */
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_mvfr2[] = {
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 4, 4, 0),		/* FPMisc */
++	ARM64_FTR_BITS(FTR_HIDDEN, FTR_STRICT, FTR_LOWER_SAFE, 0, 4, 0),		/* SIMDMisc */
++	ARM64_FTR_END,
++};
++static const struct arm64_ftr_bits ftr_raz[] = {
++	ARM64_FTR_END,
++};
++struct rk_id { u32 id; const struct arm64_ftr_bits *bits; u64 value; };
++static struct rk_id ids[] = {
++	{ SYS_ID_PFR0_EL1, ftr_id_pfr0 },
++	{ SYS_ID_PFR1_EL1, ftr_generic_32bits },
++	{ SYS_ID_DFR0_EL1, ftr_id_dfr0 },
++	{ SYS_ID_MMFR0_EL1, ftr_id_mmfr0 },
++	{ SYS_ID_MMFR1_EL1, ftr_generic_32bits },
++	{ SYS_ID_MMFR2_EL1, ftr_generic_32bits },
++	{ SYS_ID_MMFR3_EL1, ftr_generic_32bits },
++	{ SYS_ID_ISAR0_EL1, ftr_generic_32bits },
++	{ SYS_ID_ISAR1_EL1, ftr_generic_32bits },
++	{ SYS_ID_ISAR2_EL1, ftr_generic_32bits },
++	{ SYS_ID_ISAR3_EL1, ftr_generic_32bits },
++	{ SYS_ID_ISAR4_EL1, ftr_generic_32bits },
++	{ SYS_ID_ISAR5_EL1, ftr_id_isar5 },
++	{ SYS_ID_MMFR4_EL1, ftr_id_mmfr4 },
++	{ SYS_MVFR0_EL1, ftr_generic_32bits },
++	{ SYS_MVFR1_EL1, ftr_generic_32bits },
++	{ SYS_MVFR2_EL1, ftr_mvfr2 },
++	{ SYS_ID_AA64PFR0_EL1, ftr_id_aa64pfr0 },
++	{ SYS_ID_AA64PFR1_EL1, ftr_id_aa64pfr1 },
++	{ SYS_ID_AA64DFR0_EL1, ftr_id_aa64dfr0 },
++	{ SYS_ID_AA64DFR1_EL1, ftr_raz },
++	{ SYS_ID_AA64ISAR0_EL1, ftr_id_aa64isar0 },
++	{ SYS_ID_AA64ISAR1_EL1, ftr_id_aa64isar1 },
++	{ SYS_ID_AA64MMFR0_EL1, ftr_id_aa64mmfr0 },
++	{ SYS_ID_AA64MMFR1_EL1, ftr_id_aa64mmfr1 },
++	{ SYS_ID_AA64MMFR2_EL1, ftr_id_aa64mmfr2 },
++};
++
++static u64 rk_raw(u32 id)
++{
++	switch (id) {
++	case SYS_ID_PFR0_EL1: return read_sysreg_s(SYS_ID_PFR0_EL1);
++	case SYS_ID_PFR1_EL1: return read_sysreg_s(SYS_ID_PFR1_EL1);
++	case SYS_ID_DFR0_EL1: return read_sysreg_s(SYS_ID_DFR0_EL1);
++	case SYS_ID_MMFR0_EL1: return read_sysreg_s(SYS_ID_MMFR0_EL1);
++	case SYS_ID_MMFR1_EL1: return read_sysreg_s(SYS_ID_MMFR1_EL1);
++	case SYS_ID_MMFR2_EL1: return read_sysreg_s(SYS_ID_MMFR2_EL1);
++	case SYS_ID_MMFR3_EL1: return read_sysreg_s(SYS_ID_MMFR3_EL1);
++	case SYS_ID_ISAR0_EL1: return read_sysreg_s(SYS_ID_ISAR0_EL1);
++	case SYS_ID_ISAR1_EL1: return read_sysreg_s(SYS_ID_ISAR1_EL1);
++	case SYS_ID_ISAR2_EL1: return read_sysreg_s(SYS_ID_ISAR2_EL1);
++	case SYS_ID_ISAR3_EL1: return read_sysreg_s(SYS_ID_ISAR3_EL1);
++	case SYS_ID_ISAR4_EL1: return read_sysreg_s(SYS_ID_ISAR4_EL1);
++	case SYS_ID_ISAR5_EL1: return read_sysreg_s(SYS_ID_ISAR5_EL1);
++	case SYS_ID_MMFR4_EL1: return read_sysreg_s(SYS_ID_MMFR4_EL1);
++	case SYS_MVFR0_EL1: return read_sysreg_s(SYS_MVFR0_EL1);
++	case SYS_MVFR1_EL1: return read_sysreg_s(SYS_MVFR1_EL1);
++	case SYS_MVFR2_EL1: return read_sysreg_s(SYS_MVFR2_EL1);
++	case SYS_ID_AA64PFR0_EL1: return read_sysreg_s(SYS_ID_AA64PFR0_EL1);
++	case SYS_ID_AA64PFR1_EL1: return read_sysreg_s(SYS_ID_AA64PFR1_EL1);
++	case SYS_ID_AA64DFR0_EL1: return read_sysreg_s(SYS_ID_AA64DFR0_EL1);
++	case SYS_ID_AA64DFR1_EL1: return read_sysreg_s(SYS_ID_AA64DFR1_EL1);
++	case SYS_ID_AA64ISAR0_EL1: return read_sysreg_s(SYS_ID_AA64ISAR0_EL1);
++	case SYS_ID_AA64ISAR1_EL1: return read_sysreg_s(SYS_ID_AA64ISAR1_EL1);
++	case SYS_ID_AA64MMFR0_EL1: return read_sysreg_s(SYS_ID_AA64MMFR0_EL1);
++	case SYS_ID_AA64MMFR1_EL1: return read_sysreg_s(SYS_ID_AA64MMFR1_EL1);
++	case SYS_ID_AA64MMFR2_EL1: return read_sysreg_s(SYS_ID_AA64MMFR2_EL1);
++	default: BUG();
++	}
++}
++
++/* Same valid-field mask as init_cpu_ftr_reg. Reject heterogeneity instead
++ * of exposing a feature that another physical CPU cannot provide. */
++bool rk_ftr_match(bool first)
++{
++	unsigned int i;
++
++	if (!system_supports_32bit_el0())
++		return false;
++	for (i = 0; i < ARRAY_SIZE(ids); i++) {
++		const struct arm64_ftr_bits *b;
++		u64 mask = 0, val;
++
++		for (b = ids[i].bits; b->width; b++)
++			mask |= arm64_ftr_mask(b);
++		val = rk_raw(ids[i].id) & mask;
++		if (first)
++			ids[i].value = val;
++		else if (ids[i].value != val)
++			return false;
++	}
++	return true;
++}
++
++u64 rk_read_ftr(u32 id)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(ids); i++)
++		if (ids[i].id == id)
++			return ids[i].value;
++	WARN_ON_ONCE(1);
++	return 0;
++}
+--- /dev/null
++++ b/port/rk_ftr.h
+@@ -0,0 +1 @@
++bool rk_ftr_match(bool first);
+--- /dev/null
++++ b/port/rk_ram.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/kref.h>
++struct rk_ram {
++	struct kref refs;
++	struct kvm *owner;
++	unsigned long start, end, count;
++	struct page **pages;
++	bool revoked;
++};
++int rk_bind(struct kvm *, struct kvm_memory_slot *);
++void rk_put(struct rk_ram *);
+--- /dev/null
++++ b/port/rk_ram.inc
+@@ -0,0 +1,149 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include "rk_ram.h"
++/* Global hard ceiling in addition to requiring a privileged VM owner. */
++#define RK_LIMIT ((2UL << 30) >> PAGE_SHIFT)
++static atomic_long_t rk_pages = ATOMIC_LONG_INIT(0);
++
++static void rk_release(struct kref *ref)
++{
++	struct rk_ram *r = container_of(ref, struct rk_ram, refs);
++	unsigned long i;
++
++	if (r->pages)
++		for (i = 0; i < r->count && r->pages[i]; i++) {
++			put_page(r->pages[i]);
++			cond_resched();
++		}
++	kvfree(r->pages);
++	atomic_long_sub(r->count, &rk_pages);
++	kfree(r);
++}
++
++void rk_put(struct rk_ram *r)
++{
++	if (r)
++		kref_put(&r->refs, rk_release);
++}
++
++static void rk_open(struct vm_area_struct *v)
++{
++	struct rk_ram *r = v->vm_private_data;
++
++	kref_get(&r->refs);
++}
++
++static void rk_close(struct vm_area_struct *v)
++{
++	struct rk_ram *r = v->vm_private_data;
++	struct kvm *k = r->owner;
++
++	/* vm_file pins the VM. Revoke the entire object even on an
++	 * unexpected VMA clone. No new S2 PTE may survive this point. */
++	spin_lock(&k->mmu_lock);
++	WRITE_ONCE(r->revoked, true);
++	spin_unlock(&k->mmu_lock);
++	kvm_mmu_notifier_invalidate_range_start(&k->mmu_notifier, k->mm,
++						r->start, r->end, true);
++	kvm_mmu_notifier_invalidate_range_end(&k->mmu_notifier, k->mm,
++					      r->start, r->end);
++	rk_put(r);
++}
++
++static vm_fault_t rk_fault(struct vm_fault *vmf)
++{
++	struct rk_ram *r = vmf->vma->vm_private_data;
++
++	if (vmf->vma->vm_mm != r->owner->mm || READ_ONCE(r->revoked) ||
++	    vmf->pgoff >= r->count || PageHWPoison(r->pages[vmf->pgoff]))
++		return VM_FAULT_SIGBUS;
++	vmf->page = r->pages[vmf->pgoff];
++	get_page(vmf->page);
++	return 0;
++}
++
++static int rk_split(struct vm_area_struct *v, unsigned long addr)
++{
++	return -EINVAL;
++}
++
++static int rk_move(struct vm_area_struct *v)
++{
++	return -EINVAL;
++}
++
++static const struct vm_operations_struct rk_ops = {
++	.open = rk_open, .close = rk_close, .fault = rk_fault,
++	.split = rk_split, .mremap = rk_move,
++};
++
++static int rk_mmap(struct file *file, struct vm_area_struct *v)
++{
++	struct kvm *k = file->private_data;
++	unsigned long n = vma_pages(v), i;
++	struct rk_ram *r;
++	int err = -ENOMEM;
++
++	if (k->mm != current->mm || v->vm_mm != k->mm ||
++	    !capable(CAP_SYS_RESOURCE))
++		return -EPERM;
++	if (!n || n > RK_LIMIT || v->vm_pgoff || !(v->vm_flags & VM_SHARED) ||
++	    !(v->vm_flags & VM_WRITE) || !(v->vm_flags & VM_READ) ||
++	    (v->vm_flags & VM_EXEC))
++		return -EINVAL;
++	r = kzalloc(sizeof(*r), GFP_KERNEL);
++	if (!r)
++		return -ENOMEM;
++	kref_init(&r->refs);
++	r->owner = k;
++	r->start = v->vm_start;
++	r->end = v->vm_end;
++	r->count = n;
++	if (atomic_long_add_return(n, &rk_pages) > RK_LIMIT)
++		goto fail;
++	r->pages = kvcalloc(n, sizeof(*r->pages), GFP_KERNEL);
++	if (!r->pages)
++		goto fail;
++	for (i = 0; i < n; i++) {
++		if (fatal_signal_pending(current)) {
++			err = -EINTR;
++			goto fail;
++		}
++		r->pages[i] = alloc_page(GFP_HIGHUSER | __GFP_ZERO |
++					 __GFP_NORETRY | __GFP_NOWARN);
++		if (!r->pages[i])
++			goto fail;
++		cond_resched();
++	}
++	v->vm_flags &= ~VM_MAYEXEC;
++	v->vm_flags |= VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO;
++	v->vm_private_data = r;
++	v->vm_ops = &rk_ops;
++	return 0;
++fail:
++	rk_put(r);
++	return err;
++}
++
++/* Caller holds mmap_sem. A live slot owns an independent reference until
++ * KVM has retired the old memslot array under SRCU and unmapped Stage-2. */
++int rk_bind(struct kvm *k, struct kvm_memory_slot *slot)
++{
++	unsigned long a = slot->userspace_addr;
++	struct vm_area_struct *v = find_vma(k->mm, a);
++	struct rk_ram *r;
++
++	if (!v || v->vm_ops != &rk_ops || a < v->vm_start ||
++	    !(v->vm_flags & VM_READ) || !(v->vm_flags & VM_WRITE) ||
++	    slot->npages > ((v->vm_end - a) >> PAGE_SHIFT))
++		return -EINVAL;
++	r = v->vm_private_data;
++	if (r->owner != k || r->start != v->vm_start || r->end != v->vm_end ||
++	    v->vm_pgoff || READ_ONCE(r->revoked) ||
++	    (slot->rk_ram && slot->rk_ram != r))
++		return -EFAULT;
++	if (!slot->rk_ram) {
++		kref_get(&r->refs);
++		slot->rk_ram = r;
++	}
++	return 0;
++}
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -322,6 +322,9 @@
+ #define KVM_MEM_MAX_NR_PAGES ((1UL << 31) - 1)
+ 
+ struct kvm_memory_slot {
++#ifdef PORT_KVM
++	struct rk_ram *rk_ram;
++#endif
+ 	gfn_t base_gfn;
+ 	unsigned long npages;
+ 	unsigned long *dirty_bitmap;

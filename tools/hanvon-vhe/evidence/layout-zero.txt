@@ -1,0 +1,9 @@
+port
+task_struct 3712
+mm 1256
+active_mm 1264
+pid 1432
+thread 2704
+mm_struct 888
+kvm 5776
+kvm_vcpu 9168
