@@ -1,0 +1,62 @@
+obj-m := kvm.o
+ccflags-y += -I@ROOT@/port -I@ROOT@/port/a -I@ROOT@/port/v/arm/vgic -DPORT_KVM -DCONFIG_KVM=1 -DCONFIG_HAVE_KVM_CPU_RELAX_INTERCEPT=1 -DCONFIG_HAVE_KVM_ARCH_TLB_FLUSH_ALL=1 -DCONFIG_KVM_MMIO=1 -DCONFIG_KVM_ARM_HOST=1 -DCONFIG_KVM_GENERIC_DIRTYLOG_READ_PROTECT=1 -DCONFIG_SRCU=1 -DCONFIG_KVM_VFIO=1 -DCONFIG_HAVE_KVM_EVENTFD=1 -DCONFIG_HAVE_KVM_IRQFD=1 -DCONFIG_KVM_ARM_PMU=1 -DCONFIG_HAVE_KVM_MSI=1 -DCONFIG_HAVE_KVM_IRQCHIP=1 -DCONFIG_HAVE_KVM_IRQ_ROUTING=1 -DCONFIG_HAVE_KVM_VCPU_RUN_PID_CHANGE=1  -g -Wno-error
+asflags-y += -DPORT_KVM -DCONFIG_KVM=1 -DCONFIG_HAVE_KVM_CPU_RELAX_INTERCEPT=1 -DCONFIG_HAVE_KVM_ARCH_TLB_FLUSH_ALL=1 -DCONFIG_KVM_MMIO=1 -DCONFIG_KVM_ARM_HOST=1 -DCONFIG_KVM_GENERIC_DIRTYLOG_READ_PROTECT=1 -DCONFIG_SRCU=1 -DCONFIG_KVM_VFIO=1 -DCONFIG_HAVE_KVM_EVENTFD=1 -DCONFIG_HAVE_KVM_IRQFD=1 -DCONFIG_KVM_ARM_PMU=1 -DCONFIG_HAVE_KVM_MSI=1 -DCONFIG_HAVE_KVM_IRQCHIP=1 -DCONFIG_HAVE_KVM_IRQ_ROUTING=1 -DCONFIG_HAVE_KVM_VCPU_RUN_PID_CHANGE=1  -I@ROOT@/port/a
+
+kvm-y += v/kvm_main.o
+kvm-y += v/coalesced_mmio.o
+kvm-y += v/eventfd.o
+kvm-y += v/vfio.o
+kvm-y += v/arm/arm.o
+kvm-y += v/arm/mmu.o
+kvm-y += v/arm/mmio.o
+kvm-y += v/arm/psci.o
+kvm-y += a/inject_fault.o
+kvm-y += a/regmap.o
+kvm-y += a/va_layout.o
+kvm-y += a/hyp.o
+kvm-y += a/handle_exit.o
+kvm-y += a/guest.o
+kvm-y += a/debug.o
+kvm-y += a/reset.o
+kvm-y += a/sys_regs.o
+kvm-y += a/sys_regs_generic_v8.o
+kvm-y += a/vgic-sys-reg-v3.o
+kvm-y += a/fpsimd.o
+kvm-y += v/arm/aarch32.o
+kvm-y += v/arm/vgic/vgic.o
+kvm-y += v/arm/vgic/vgic-init.o
+kvm-y += v/arm/vgic/vgic-irqfd.o
+kvm-y += v/arm/vgic/vgic-v2.o
+kvm-y += v/arm/vgic/vgic-v3.o
+kvm-y += v/arm/vgic/vgic-mmio.o
+kvm-y += v/arm/vgic/vgic-mmio-v2.o
+kvm-y += v/arm/vgic/vgic-mmio-v3.o
+kvm-y += v/arm/vgic/vgic-kvm-device.o
+kvm-y += v/arm/vgic/vgic-its.o
+kvm-y += v/arm/vgic/vgic-debug.o
+kvm-y += v/irqchip.o
+kvm-y += v/arm/arch_timer.o
+kvm-y += v/arm/pmu.o
+kvm-y += v/arm/hyp/vgic-v3-sr.o
+kvm-y += v/arm/hyp/timer-sr.o
+kvm-y += v/arm/hyp/aarch32.o
+kvm-y += a/hyp/vgic-v2-cpuif-proxy.o
+kvm-y += a/hyp/sysreg-sr.o
+kvm-y += a/hyp/debug-sr.o
+kvm-y += a/hyp/entry.o
+kvm-y += a/hyp/switch.o
+kvm-y += a/hyp/fpsimd.o
+kvm-y += a/hyp/tlb.o
+kvm-y += a/hyp/hyp-entry.o
+kvm-y += a/hyp/s2-setup.o
+ccflags-y += -fno-stack-protector
+asflags-y += -include @ROOT@/port/offset.h
+ccflags-y += -include @ROOT@/port/offset.h
+kvm-y += insn_local.o
+LDFLAGS_kvm.o += -T $(src)/hyp.lds
+kvm-y += local_helpers.o
+kvm-y += sve_local.o
+kvm-y += rkhost.o
+
+kvm-y += rk_ftr.o
+ccflags-y += -Dread_sanitised_ftr_reg=rk_read_ftr

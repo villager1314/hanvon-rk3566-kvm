@@ -1,3 +1,5 @@
+> 最新真机验证版本：[Guard 源码、构建说明及 ARM64 测试](guard/README.md)。以下为旧版离线记录。
+
 # 汉王 #57 VHE 实验版，限离线审阅
 
 请勿加载。对比上轮 hanvon57-vhe-a55.zip，此版取消了最后三个宿主导入，但缩小了可接受的内存类型。没有恢复通用 Linux MMU notifier API。没有修改原厂内核或设备，未验证模块加载、设备节点、EL2 执行、四 vCPU 并发或 Windows。
