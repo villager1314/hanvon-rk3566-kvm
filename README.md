@@ -2,7 +2,7 @@
 
 **Windows 11 ARM64 PE and Alpine Linux on a Hanvon e-reader, accelerated by KVM on the stock Android kernel.**
 
-[简体中文](README_CN.md) · [Tested source and launchers](https://github.com/villager1314/hanvon-rk3566-kvm/tree/c3b803cbe159bd8e14f0ce18bb996e8d72686e6a/tools/hanvon-vhe/v21) · [Build notes and limitations](https://github.com/villager1314/hanvon-rk3566-kvm/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/README.md)
+[简体中文](README_CN.md) · [Tested source and launchers](https://github.com/villager1314/KVM-Reborn/tree/c3b803cbe159bd8e14f0ce18bb996e8d72686e6a/tools/hanvon-vhe/v21) · [Build notes and limitations](https://github.com/villager1314/KVM-Reborn/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/README.md)
 
 ![KVM-Reborn architecture: QEMU and Bridge V2 connect to Guard V2.1 through /dev/kvm on the RK3566.](docs/kvm-reborn.png)
 
@@ -29,18 +29,18 @@ The default 2048 MiB reservation covers 1920 MiB of guest RAM and two 64 MiB fla
 
 | Area | Source on `kvm-module` |
 |---|---|
-| VM memory ownership, sparse allocation and revocation | [Guard V2.1 memory code](https://github.com/villager1314/hanvon-rk3566-kvm/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/generated/port/rk_ram.inc) |
-| QEMU 11.1.4 compatibility | [Bridge V2 and tests](https://github.com/villager1314/hanvon-rk3566-kvm/tree/kvm-module/tools/hanvon-vhe/v21/review57/bridge-v2) |
-| EDK2 RAMFB, VirtIO Net and PE boot | [PE scripts](https://github.com/villager1314/hanvon-rk3566-kvm/tree/kvm-module/tools/hanvon-vhe/v21/bydj) |
-| Reproduction and prerequisites | [Setup guide in Chinese](https://github.com/villager1314/hanvon-rk3566-kvm/tree/kvm-module/tools/hanvon-vhe/v21) |
+| VM memory ownership, sparse allocation and revocation | [Guard V2.1 memory code](https://github.com/villager1314/KVM-Reborn/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/generated/port/rk_ram.inc) |
+| QEMU 11.1.4 compatibility | [Bridge V2 and tests](https://github.com/villager1314/KVM-Reborn/tree/kvm-module/tools/hanvon-vhe/v21/review57/bridge-v2) |
+| EDK2 RAMFB, VirtIO Net and PE boot | [PE scripts](https://github.com/villager1314/KVM-Reborn/tree/kvm-module/tools/hanvon-vhe/v21/bydj) |
+| Reproduction and prerequisites | [Setup guide in Chinese](https://github.com/villager1314/KVM-Reborn/tree/kvm-module/tools/hanvon-vhe/v21) |
 
 ### Run the offline tests
 
 With Git, Python 3.11+ and GCC with pthreads, use a fresh directory:
 
 ```sh
-git clone --filter=blob:none --sparse --single-branch -b kvm-module https://github.com/villager1314/hanvon-rk3566-kvm.git
-cd hanvon-rk3566-kvm
+git clone --filter=blob:none --sparse --single-branch -b kvm-module https://github.com/villager1314/KVM-Reborn.git
+cd KVM-Reborn
 git sparse-checkout set tools/hanvon-vhe/v21
 cd tools/hanvon-vhe/v21
 python3 guard-v21/scripts/test-v2.py

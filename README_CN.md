@@ -2,7 +2,7 @@
 
 **在汉王墨水屏阅读器上，用原厂 Android 内核和 KVM 硬件加速启动 Windows 11 ARM64 PE 与 Alpine Linux。**
 
-[English](README.md) · [实测源码与启动脚本](https://github.com/villager1314/hanvon-rk3566-kvm/tree/c3b803cbe159bd8e14f0ce18bb996e8d72686e6a/tools/hanvon-vhe/v21) · [编译与安全说明](https://github.com/villager1314/hanvon-rk3566-kvm/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/README.md)
+[English](README.md) · [实测源码与启动脚本](https://github.com/villager1314/KVM-Reborn/tree/c3b803cbe159bd8e14f0ce18bb996e8d72686e6a/tools/hanvon-vhe/v21) · [编译与安全说明](https://github.com/villager1314/KVM-Reborn/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/README.md)
 
 ![汉王 RK3566 上从 QEMU、Bridge V2 到独立 KVM 模块和 EL2 的运行路径](docs/kvm-reborn.png)
 
@@ -21,19 +21,19 @@ PE 内的 CPU-Z ARM64 1.05（测试版本 17.01.64）单线程 **55.2**，四线
 
 ## 关键实现
 
-* [Guard V2.1](https://github.com/villager1314/hanvon-rk3566-kvm/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/generated/port/rk_ram.inc)：原厂内核缺少跟踪任意用户态映射变化所需的 MMU Notifier。模块通过 VM 文件描述符管理客体内存，首次访问才分配物理页，已分配页保留至对象释放。
-* [Bridge V2](https://github.com/villager1314/hanvon-rk3566-kvm/tree/kvm-module/tools/hanvon-vhe/v21/review57/bridge-v2)：识别指定版本 QEMU 的 RAM 与 Flash 映射请求，将其转到 VM 文件描述符。默认预约预算 2048 MiB，包含两块各 64 MiB 的 Flash。实际物理内存仍需为 Android 留出余量。
-* [PE 启动工具](https://github.com/villager1314/hanvon-rk3566-kvm/tree/kvm-module/tools/hanvon-vhe/v21/bydj)：独立的 EDK2 1080p 固件副本、持久化 UEFI 变量、自动引导和 VirtIO 网卡。禁用网卡可选的 PXE ROM，避免额外的 256 KiB 内存槽导致启动失败。
+* [Guard V2.1](https://github.com/villager1314/KVM-Reborn/blob/kvm-module/tools/hanvon-vhe/v21/guard-v21/generated/port/rk_ram.inc)：原厂内核缺少跟踪任意用户态映射变化所需的 MMU Notifier。模块通过 VM 文件描述符管理客体内存，首次访问才分配物理页，已分配页保留至对象释放。
+* [Bridge V2](https://github.com/villager1314/KVM-Reborn/tree/kvm-module/tools/hanvon-vhe/v21/review57/bridge-v2)：识别指定版本 QEMU 的 RAM 与 Flash 映射请求，将其转到 VM 文件描述符。默认预约预算 2048 MiB，包含两块各 64 MiB 的 Flash。实际物理内存仍需为 Android 留出余量。
+* [PE 启动工具](https://github.com/villager1314/KVM-Reborn/tree/kvm-module/tools/hanvon-vhe/v21/bydj)：独立的 EDK2 1080p 固件副本、持久化 UEFI 变量、自动引导和 VirtIO 网卡。禁用网卡可选的 PXE ROM，避免额外的 256 KiB 内存槽导致启动失败。
 
 ## 从哪里开始
 
-源码位于 `kvm-module` 分支的 `tools/hanvon-vhe/v21/`。建议先看[构建与启动指南](https://github.com/villager1314/hanvon-rk3566-kvm/tree/kvm-module/tools/hanvon-vhe/v21)。仓库不包含 Windows 镜像、第三方驱动二进制和预编译模块。
+源码位于 `kvm-module` 分支的 `tools/hanvon-vhe/v21/`。建议先看[构建与启动指南](https://github.com/villager1314/KVM-Reborn/tree/kvm-module/tools/hanvon-vhe/v21)。仓库不包含 Windows 镜像、第三方驱动二进制和预编译模块。
 
 使用 Git、Python 3.11+ 和支持 pthread 的 GCC，可在新目录中只检出项目部分，运行离线测试：
 
 ```sh
-git clone --filter=blob:none --sparse --single-branch -b kvm-module https://github.com/villager1314/hanvon-rk3566-kvm.git
-cd hanvon-rk3566-kvm
+git clone --filter=blob:none --sparse --single-branch -b kvm-module https://github.com/villager1314/KVM-Reborn.git
+cd KVM-Reborn
 git sparse-checkout set tools/hanvon-vhe/v21
 cd tools/hanvon-vhe/v21
 python3 guard-v21/scripts/test-v2.py
