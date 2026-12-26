@@ -1,0 +1,1820 @@
+--- a/port/Makefile
++++ b/port/Makefile
+@@ -10,7 +10,6 @@
+ kvm-y += v/arm/mmu.o
+ kvm-y += v/arm/mmio.o
+ kvm-y += v/arm/psci.o
+-kvm-y += v/arm/perf.o
+ kvm-y += a/inject_fault.o
+ kvm-y += a/regmap.o
+ kvm-y += a/va_layout.o
+--- a/port/a/hyp/switch.c
++++ b/port/a/hyp/switch.c
+@@ -476,6 +476,10 @@
+ 	struct kvm_cpu_context *guest_ctxt;
+ 	u64 exit_code;
+ 
++	u64 host_hcr = read_sysreg(hcr_el2);
++	u64 host_cpacr = read_sysreg(cpacr_el1);
++	u64 host_vttbr = read_sysreg(vttbr_el2);
++
+ 	host_ctxt = vcpu->arch.host_cpu_context;
+ 	host_ctxt->__hyp_running_vcpu = vcpu;
+ 	guest_ctxt = &vcpu->arch.ctxt;
+@@ -502,6 +506,10 @@
+ 	sysreg_save_guest_state_vhe(guest_ctxt);
+ 
+ 	__deactivate_traps(vcpu);
++	write_sysreg(host_vttbr, vttbr_el2);
++	write_sysreg(host_hcr, hcr_el2);
++	write_sysreg(host_cpacr, cpacr_el1);
++	isb();
+ 
+ 	sysreg_restore_host_state_vhe(host_ctxt);
+ 
+--- a/port/a/hyp/tlb.c
++++ b/port/a/hyp/tlb.c
+@@ -21,72 +21,35 @@
+ #include <asm/kvm_mmu.h>
+ #include <asm/tlbflush.h>
+ 
+-static void __hyp_text __tlb_switch_to_guest_vhe(struct kvm *kvm,
+-						 unsigned long *flags)
++struct rk_tlb_state { unsigned long flags; u64 hcr, vttbr; };
++
++static inline void rk_tlb_enter(struct kvm *kvm, struct rk_tlb_state *s)
+ {
+-	u64 val;
+-
+-	local_irq_save(*flags);
+-
+-	/*
+-	 * With VHE enabled, we have HCR_EL2.{E2H,TGE} = {1,1}, and
+-	 * most TLB operations target EL2/EL0. In order to affect the
+-	 * guest TLBs (EL1/EL0), we need to change one of these two
+-	 * bits. Changing E2H is impossible (goodbye TTBR1_EL2), so
+-	 * let's flip TGE before executing the TLB operation.
+-	 */
++	local_irq_save(s->flags);
++	s->hcr = read_sysreg(hcr_el2);
++	s->vttbr = read_sysreg(vttbr_el2);
+ 	write_sysreg(kvm->arch.vttbr, vttbr_el2);
+-	val = read_sysreg(hcr_el2);
+-	val &= ~HCR_TGE;
+-	write_sysreg(val, hcr_el2);
++	write_sysreg(s->hcr & ~HCR_TGE, hcr_el2);
+ 	isb();
+ }
+ 
+-static void __hyp_text __tlb_switch_to_guest_nvhe(struct kvm *kvm,
+-						  unsigned long *flags)
++static inline void rk_tlb_leave(struct rk_tlb_state *s)
+ {
+-	write_sysreg(kvm->arch.vttbr, vttbr_el2);
++	write_sysreg(s->vttbr, vttbr_el2);
++	write_sysreg(s->hcr, hcr_el2);
+ 	isb();
++	local_irq_restore(s->flags);
+ }
+-
+-static hyp_alternate_select(__tlb_switch_to_guest,
+-			    __tlb_switch_to_guest_nvhe,
+-			    __tlb_switch_to_guest_vhe,
+-			    ARM64_HAS_VIRT_HOST_EXTN);
+-
+-static void __hyp_text __tlb_switch_to_host_vhe(struct kvm *kvm,
+-						unsigned long flags)
+-{
+-	/*
+-	 * We're done with the TLB operation, let's restore the host's
+-	 * view of HCR_EL2.
+-	 */
+-	write_sysreg(0, vttbr_el2);
+-	write_sysreg(HCR_HOST_VHE_FLAGS, hcr_el2);
+-	isb();
+-	local_irq_restore(flags);
+-}
+-
+-static void __hyp_text __tlb_switch_to_host_nvhe(struct kvm *kvm,
+-						 unsigned long flags)
+-{
+-	write_sysreg(0, vttbr_el2);
+-}
+-
+-static hyp_alternate_select(__tlb_switch_to_host,
+-			    __tlb_switch_to_host_nvhe,
+-			    __tlb_switch_to_host_vhe,
+-			    ARM64_HAS_VIRT_HOST_EXTN);
+ 
+ void __hyp_text __kvm_tlb_flush_vmid_ipa(struct kvm *kvm, phys_addr_t ipa)
+ {
+-	unsigned long flags;
++	struct rk_tlb_state state;
+ 
+ 	dsb(ishst);
+ 
+ 	/* Switch to requested VMID */
+ 	kvm = kern_hyp_va(kvm);
+-	__tlb_switch_to_guest()(kvm, &flags);
++	rk_tlb_enter(kvm, &state);
+ 
+ 	/*
+ 	 * We could do so much better if we had the VA as well.
+@@ -129,39 +92,39 @@
+ 	if (!has_vhe())
+ 		__flush_icache_all();
+ 
+-	__tlb_switch_to_host()(kvm, flags);
++	rk_tlb_leave(&state);
+ }
+ 
+ void __hyp_text __kvm_tlb_flush_vmid(struct kvm *kvm)
+ {
+-	unsigned long flags;
++	struct rk_tlb_state state;
+ 
+ 	dsb(ishst);
+ 
+ 	/* Switch to requested VMID */
+ 	kvm = kern_hyp_va(kvm);
+-	__tlb_switch_to_guest()(kvm, &flags);
++	rk_tlb_enter(kvm, &state);
+ 
+ 	__tlbi(vmalls12e1is);
+ 	dsb(ish);
+ 	isb();
+ 
+-	__tlb_switch_to_host()(kvm, flags);
++	rk_tlb_leave(&state);
+ }
+ 
+ void __hyp_text __kvm_tlb_flush_local_vmid(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm *kvm = kern_hyp_va(kern_hyp_va(vcpu)->kvm);
+-	unsigned long flags;
++	struct rk_tlb_state state;
+ 
+ 	/* Switch to requested VMID */
+-	__tlb_switch_to_guest()(kvm, &flags);
++	rk_tlb_enter(kvm, &state);
+ 
+ 	__tlbi(vmalle1);
+ 	dsb(nsh);
+ 	isb();
+ 
+-	__tlb_switch_to_host()(kvm, flags);
++	rk_tlb_leave(&state);
+ }
+ 
+ void __hyp_text __kvm_flush_vm_context(void)
+--- a/port/rk_ram.h
++++ b/port/rk_ram.h
+@@ -2,6 +2,7 @@
+ #include <linux/kref.h>
+ struct rk_ram {
+ 	struct kref refs;
++	spinlock_t access;
+ 	struct kvm *owner;
+ 	unsigned long start, end, count;
+ 	struct page **pages;
+@@ -9,3 +10,23 @@
+ };
+ int rk_bind(struct kvm *, struct kvm_memory_slot *);
+ void rk_put(struct rk_ram *);
++
++/* Called with a live memslot snapshot. HVA is only an immutable offset. */
++static inline struct page *rk_slot_page(struct kvm_memory_slot *s, gfn_t gfn)
++{
++	struct rk_ram *r;
++	unsigned long base, offset;
++
++	if (!s || (s->flags & KVM_MEMSLOT_INVALID) ||
++	    gfn < s->base_gfn || gfn - s->base_gfn >= s->npages)
++		return NULL;
++	r = s->rk_ram;
++	if (!r || READ_ONCE(r->revoked) || s->userspace_addr < r->start)
++		return NULL;
++	base = (s->userspace_addr - r->start) >> PAGE_SHIFT;
++	offset = gfn - s->base_gfn;
++	if (base >= r->count || offset >= r->count - base ||
++	    PageHWPoison(r->pages[base + offset]))
++		return NULL;
++	return r->pages[base + offset];
++}
+--- a/port/rk_ram.inc
++++ b/port/rk_ram.inc
+@@ -39,9 +39,11 @@
+ 
+ 	/* vm_file pins the VM. Revoke the entire object even on an
+ 	 * unexpected VMA clone. No new S2 PTE may survive this point. */
+-	spin_lock(&k->mmu_lock);
++	spin_lock_irq(&k->mmu_lock);
++	spin_lock(&r->access);
+ 	WRITE_ONCE(r->revoked, true);
+-	spin_unlock(&k->mmu_lock);
++	spin_unlock(&r->access);
++	spin_unlock_irq(&k->mmu_lock);
+ 	kvm_mmu_notifier_invalidate_range_start(&k->mmu_notifier, k->mm,
+ 						r->start, r->end, true);
+ 	kvm_mmu_notifier_invalidate_range_end(&k->mmu_notifier, k->mm,
+@@ -94,6 +96,7 @@
+ 	if (!r)
+ 		return -ENOMEM;
+ 	kref_init(&r->refs);
++	spin_lock_init(&r->access);
+ 	r->owner = k;
+ 	r->start = v->vm_start;
+ 	r->end = v->vm_end;
+--- a/port/v/arm/arch_timer.c
++++ b/port/v/arm/arch_timer.c
+@@ -222,11 +222,23 @@
+ {
+ 	u64 cval, now;
+ 
+-	if (timer_ctx->loaded) {
++	if (READ_ONCE(timer_ctx->loaded)) {
++		struct kvm_vcpu *owner;
+ 		u32 cnt_ctl;
++
++		/* A remote IRQ sampler must never read its own CNTV_CTL
++		 * for a vCPU hosted by another processor. */
++		preempt_disable();
++		owner = kvm_arm_get_running_vcpu();
++		if (!owner || vcpu_vtimer(owner) != timer_ctx ||
++		    !READ_ONCE(timer_ctx->loaded)) {
++			preempt_enable();
++			return READ_ONCE(timer_ctx->irq.level);
++		}
+ 
+ 		/* Only the virtual timer can be loaded so far */
+ 		cnt_ctl = read_sysreg_el0(cntv_ctl);
++		preempt_enable();
+ 		return  (cnt_ctl & ARCH_TIMER_CTRL_ENABLE) &&
+ 		        (cnt_ctl & ARCH_TIMER_CTRL_IT_STAT) &&
+ 		       !(cnt_ctl & ARCH_TIMER_CTRL_IT_MASK);
+@@ -275,7 +287,7 @@
+ {
+ 	int ret;
+ 
+-	timer_ctx->irq.level = new_level;
++	WRITE_ONCE(timer_ctx->irq.level, new_level);
+ 	trace_kvm_timer_update_irq(vcpu->vcpu_id, timer_ctx->irq.irq,
+ 				   timer_ctx->irq.level);
+ 
+@@ -358,7 +370,7 @@
+ 	write_sysreg_el0(0, cntv_ctl);
+ 	isb();
+ 
+-	vtimer->loaded = false;
++	WRITE_ONCE(vtimer->loaded, false);
+ out:
+ 	local_irq_restore(flags);
+ }
+@@ -415,7 +427,7 @@
+ 		write_sysreg_el0(vtimer->cnt_ctl, cntv_ctl);
+ 	}
+ 
+-	vtimer->loaded = true;
++	WRITE_ONCE(vtimer->loaded, true);
+ out:
+ 	local_irq_restore(flags);
+ }
+@@ -730,6 +742,27 @@
+ 	return 0;
+ }
+ 
++/* The timer PPI is owned only after request_percpu_irq succeeds. */
++static bool rk_forwarded;
++static void rk_drop_timer_irq(void)
++{
++	if (rk_forwarded) {
++		WARN_ON(irq_set_vcpu_affinity(host_vtimer_irq, NULL));
++		rk_forwarded = false;
++		static_branch_disable(&has_gic_active_state);
++	}
++	synchronize_irq(host_vtimer_irq);
++	free_percpu_irq(host_vtimer_irq, kvm_get_running_vcpus());
++	host_vtimer_irq = 0;
++	timecounter = NULL;
++}
++
++void rk_timer_exit(void)
++{
++	cpuhp_remove_state(CPUHP_AP_KVM_ARM_TIMER_STARTING);
++	rk_drop_timer_irq();
++}
++
+ extern int rk_timer_info(struct arch_timer_kvm_info *info);
+ int kvm_timer_hyp_init(bool has_gic)
+ {
+@@ -778,17 +811,20 @@
+ 			goto out_free_irq;
+ 		}
+ 
++		rk_forwarded = true;
+ 		static_branch_enable(&has_gic_active_state);
+ 	}
+ 
+ 	kvm_debug("virtual timer IRQ%d\n", host_vtimer_irq);
+ 
+-	cpuhp_setup_state(CPUHP_AP_KVM_ARM_TIMER_STARTING,
++	err = cpuhp_setup_state(CPUHP_AP_KVM_ARM_TIMER_STARTING,
+ 			  "kvm/arm/timer:starting", kvm_timer_starting_cpu,
+ 			  kvm_timer_dying_cpu);
++	if (err)
++		goto out_free_irq;
+ 	return 0;
+ out_free_irq:
+-	free_percpu_irq(host_vtimer_irq, kvm_get_running_vcpus());
++	rk_drop_timer_irq();
+ 	return err;
+ }
+ 
+--- a/port/v/arm/arm.c
++++ b/port/v/arm/arm.c
+@@ -108,10 +108,7 @@
+ 	return 0;
+ }
+ 
+-void kvm_arch_check_processor_compat(void *rtn)
+-{
+-	*(int *)rtn = 0;
+-}
++
+ 
+ 
+ /**
+@@ -206,7 +203,6 @@
+ 	case KVM_CAP_IOEVENTFD:
+ 	case KVM_CAP_DEVICE_CTRL:
+ 	case KVM_CAP_USER_MEMORY:
+-	case KVM_CAP_SYNC_MMU:
+ 	case KVM_CAP_DESTROY_MEMORY_REGION_WORKS:
+ 	case KVM_CAP_ONE_REG:
+ 	case KVM_CAP_ARM_PSCI:
+@@ -382,10 +378,53 @@
+ 	       ssbs == ID_AA64PFR1_SSBS_PSTATE_INSNS;
+ }
+ 
++void kvm_arch_check_processor_compat(void *rtn)
++{
++	*(int *)rtn = rk_vhe_cpu_ok() && rk_ftr_match(false) ? 0 : -ENODEV;
++}
++
++extern int rk_ich_save(void);
++extern void rk_ich_restore(void);
++extern void rk_cpu_lost(void);
++extern bool rk_cpu_failed(void);
++
++struct rk_host_regs {
++	u64 vtcr, cnthctl, cntvoff, cval, ctl;
++	u64 hstr, mdcr, pmuser, pmsel, vmpidr, vttbr;
++	bool suspended;
++};
++static DEFINE_PER_CPU(struct rk_host_regs, rk_host);
++
++static void rk_save_run(void)
++{
++	struct rk_host_regs *r = this_cpu_ptr(&rk_host);
++
++	r->mdcr = read_sysreg(mdcr_el2);
++	r->hstr = read_sysreg(hstr_el2);
++	r->pmuser = read_sysreg(pmuserenr_el0);
++	r->pmsel = read_sysreg(pmselr_el0);
++	r->vmpidr = read_sysreg(vmpidr_el2);
++	r->vttbr = read_sysreg(vttbr_el2);
++}
++
++static void rk_restore_run(void)
++{
++	struct rk_host_regs *r = this_cpu_ptr(&rk_host);
++
++	write_sysreg(r->vttbr, vttbr_el2);
++	write_sysreg(r->vmpidr, vmpidr_el2);
++	write_sysreg(r->pmsel, pmselr_el0);
++	write_sysreg(r->pmuser, pmuserenr_el0);
++	write_sysreg(r->hstr, hstr_el2);
++	write_sysreg(r->mdcr, mdcr_el2);
++	isb();
++}
++
+ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+ {
+ 	int *last_ran;
+ 
++	rk_save_run();
+ 	last_ran = this_cpu_ptr(vcpu->kvm->arch.last_vcpu_ran);
+ 
+ 	/*
+@@ -397,7 +436,7 @@
+ 		*last_ran = vcpu->vcpu_id;
+ 	}
+ 
+-	vcpu->cpu = cpu;
++	WRITE_ONCE(vcpu->cpu, cpu);
+ 	vcpu->arch.host_cpu_context = this_cpu_ptr(&kvm_host_cpu_state);
+ 
+ 	kvm_arm_set_running_vcpu(vcpu);
+@@ -417,7 +456,8 @@
+ 	kvm_timer_vcpu_put(vcpu);
+ 	kvm_vgic_put(vcpu);
+ 
+-	vcpu->cpu = -1;
++	rk_restore_run();
++	WRITE_ONCE(vcpu->cpu, -1);
+ 
+ 	kvm_arm_set_running_vcpu(NULL);
+ }
+@@ -740,12 +780,14 @@
+ 			break;
+ 		}
+ 		/* CPU ownership ends before every reschedule or sleep. */
+-		if (WARN_ON_ONCE(!rk_vhe_cpu_ok() || !__this_cpu_read(kvm_arm_hardware_enabled))) {
++		if (unlikely(rk_cpu_failed() || !rk_vhe_cpu_ok() || !__this_cpu_read(kvm_arm_hardware_enabled))) {
+ 			preempt_enable();
+ 			ret = -ENODEV;
+ 			break;
+ 		}
++		local_irq_disable();
+ 		kvm_arch_vcpu_load(vcpu, smp_processor_id());
++		local_irq_enable();
+ 		kernel_neon_begin();
+ 		vcpu->arch.flags &= ~(KVM_ARM64_FP_ENABLED | KVM_ARM64_FP_HOST |
+ 				       KVM_ARM64_HOST_SVE_IN_USE | KVM_ARM64_HOST_SVE_ENABLED);
+@@ -796,8 +838,8 @@
+ 				kvm_timer_sync_hwstate(vcpu);
+ 			kvm_vgic_sync_hwstate(vcpu);
+ 			kernel_neon_end();
++			kvm_arch_vcpu_put(vcpu);
+ 			local_irq_enable();
+-			kvm_arch_vcpu_put(vcpu);
+ 			preempt_enable();
+ 			continue;
+ 		}
+@@ -871,7 +913,9 @@
+ 
+ 		/* Exit types that need handling before we can be preempted */
+ 		handle_exit_early(vcpu, run, ret);
++		local_irq_disable();
+ 		kvm_arch_vcpu_put(vcpu);
++		local_irq_enable();
+ 
+ 		preempt_enable();
+ 
+@@ -1338,62 +1382,69 @@
+ 		kvm_vgic_init_cpu_hardware();
+ }
+ 
+-static void _kvm_arch_hardware_enable(void *discard)
+-{
+-	if (WARN_ON_ONCE(!rk_vhe_cpu_ok() || !rk_ftr_match(false)))
+-		return;
+-	if (!__this_cpu_read(kvm_arm_hardware_enabled)) {
+-		cpu_hyp_reinit();
+-		__this_cpu_write(kvm_arm_hardware_enabled, 1);
+-	}
+-}
+-
+ int kvm_arch_hardware_enable(void)
+ {
++	struct rk_host_regs *r = this_cpu_ptr(&rk_host);
++	int err;
++
+ 	if (!rk_vhe_cpu_ok() || !rk_ftr_match(false))
+ 		return -ENODEV;
+-	_kvm_arch_hardware_enable(NULL);
++	if (__this_cpu_read(kvm_arm_hardware_enabled))
++		return 0;
++	r->ctl = read_sysreg_el0(cntv_ctl);
++	if ((r->ctl & ARCH_TIMER_CTRL_ENABLE) || (read_sysreg(hcr_el2) & HCR_VM))
++		return -EBUSY;
++	err = rk_ich_save();
++	if (err)
++		return err;
++	r->vtcr = read_sysreg(vtcr_el2);
++	r->cnthctl = read_sysreg(cnthctl_el2);
++	r->cntvoff = read_sysreg(cntvoff_el2);
++	r->cval = read_sysreg_el0(cntv_cval);
++	cpu_hyp_reinit();
++	isb();
++	__this_cpu_write(kvm_arm_hardware_enabled, 1);
+ 	return 0;
+ }
+ 
+-static void _kvm_arch_hardware_disable(void *discard)
+-{
+-	if (__this_cpu_read(kvm_arm_hardware_enabled)) {
+-		__this_cpu_write(kvm_arm_hardware_enabled, 0);
+-	}
+-}
+-
+ void kvm_arch_hardware_disable(void)
+ {
+-	_kvm_arch_hardware_disable(NULL);
++	struct rk_host_regs *r = this_cpu_ptr(&rk_host);
++
++	if (!__this_cpu_read(kvm_arm_hardware_enabled))
++		return;
++	__this_cpu_write(kvm_arm_hardware_enabled, 0);
++	dsb(ish);
++	rk_ich_restore();
++	write_sysreg_el0(0, cntv_ctl);
++	write_sysreg(r->cntvoff, cntvoff_el2);
++	write_sysreg_el0(r->cval, cntv_cval);
++	write_sysreg_el0(r->ctl, cntv_ctl);
++	write_sysreg(r->cnthctl, cnthctl_el2);
++	write_sysreg(r->vtcr, vtcr_el2);
++	isb();
+ }
+ 
+ #ifdef CONFIG_CPU_PM
+ static int hyp_init_cpu_pm_notifier(struct notifier_block *self,
+-				    unsigned long cmd,
+-				    void *v)
+-{
+-	/*
+-	 * kvm_arm_hardware_enabled is left with its old value over
+-	 * PM_ENTER->PM_EXIT. It is used to indicate PM_EXIT should
+-	 * re-enable hyp.
+-	 */
++				    unsigned long cmd, void *v)
++{
++	struct rk_host_regs *r = this_cpu_ptr(&rk_host);
++
+ 	switch (cmd) {
+ 	case CPU_PM_ENTER:
+-		/* No nVHE vectors are installed by this module. */
++		r->suspended = __this_cpu_read(kvm_arm_hardware_enabled);
++		if (r->suspended)
++			kvm_arch_hardware_disable();
+ 		return NOTIFY_OK;
+ 	case CPU_PM_ENTER_FAILED:
+ 	case CPU_PM_EXIT:
+-		if (!rk_vhe_cpu_ok() || !rk_ftr_match(false)) {
+-			__this_cpu_write(kvm_arm_hardware_enabled, 0);
+-			return NOTIFY_OK;
++		if (r->suspended) {
++			r->suspended = false;
++			if (kvm_arch_hardware_enable())
++				rk_cpu_lost();
+ 		}
+-		if (__this_cpu_read(kvm_arm_hardware_enabled))
+-			/* The hardware was enabled before suspend. */
+-			cpu_hyp_reinit();
+-
+ 		return NOTIFY_OK;
+-
+ 	default:
+ 		return NOTIFY_DONE;
+ 	}
+@@ -1438,52 +1489,34 @@
+ 	return 0;
+ }
+ 
++extern void rk_timer_exit(void);
++extern void rk_vgic_exit(void);
++
++/* Nothing here needs stage-2 enabled. Avoid mutating every CPU just
++ * to probe the GIC and timer. Commit the public device last in kvm_init. */
+ static int init_subsystems(void)
+ {
+-	int err = 0;
+-
+-	/*
+-	 * Enable hardware so that subsystem initialisation can access EL2.
+-	 */
+-	on_each_cpu(_kvm_arch_hardware_enable, NULL, 1);
+-
+-	/*
+-	 * Register CPU lower-power notifier
+-	 */
++	int err;
++
+ 	err = hyp_cpu_pm_init();
+ 	if (err)
+-		goto out;
+-
+-	/*
+-	 * Init HYP view of VGIC
+-	 */
++		return err;
+ 	err = kvm_vgic_hyp_init();
+-	switch (err) {
+-	case 0:
+-		vgic_present = true;
+-		break;
+-	case -ENODEV:
+-	case -ENXIO:
+-		vgic_present = false;
+-		err = 0;
+-		break;
+-	default:
+-		goto out;
+-	}
+-
+-	/*
+-	 * Init HYP architected timer support
+-	 */
+-	err = kvm_timer_hyp_init(vgic_present);
+ 	if (err)
+-		goto out;
+-
+-	kvm_perf_init();
++		goto drop_pm;
++	vgic_present = true;
++	err = kvm_timer_hyp_init(true);
++	if (err)
++		goto drop_gic;
++	/* #57 perf_guest_cbs has no reader lifetime protocol. Leave
++	 * optional host perf attribution unregistered. */
+ 	kvm_coproc_table_init();
+-
+-out:
+-	on_each_cpu(_kvm_arch_hardware_disable, NULL, 1);
+-
++	return 0;
++drop_gic:
++	vgic_present = false;
++	rk_vgic_exit();
++drop_pm:
++	hyp_cpu_pm_exit();
+ 	return err;
+ }
+ 
+@@ -1562,17 +1595,17 @@
+ 		return err;
+ 
+ 	err = init_subsystems();
+-	if (err)
+-		hyp_cpu_pm_exit();
+-	else
++	if (!err)
+ 		kvm_info("VHE-only initialization complete\n");
+ 	return err;
+ }
+ 
+ void kvm_arch_exit(void)
+ {
++	rk_timer_exit();
++	vgic_present = false;
++	rk_vgic_exit();
+ 	hyp_cpu_pm_exit();
+-	kvm_perf_teardown();
+ }
+ 
+ static int __init arm_init(void)
+@@ -1585,3 +1618,10 @@
+ }
+ 
+ module_init(arm_init);
++
++/* Ordinary unload only. All live file types hold THIS_MODULE. */
++static void __exit arm_exit(void)
++{
++	kvm_exit();
++}
++module_exit(arm_exit);
+--- a/port/v/arm/hyp/vgic-v3-sr.c
++++ b/port/v/arm/hyp/vgic-v3-sr.c
+@@ -410,6 +410,55 @@
+ 	}
+ }
+ 
++/* VHE only, called on the owning PE with migration disabled. */
++struct rk_ich_state {
++	u64 lr[16];
++	u32 ap0[4], ap1[4], hcr, vmcr, sre, nlr, nap;
++};
++static DEFINE_PER_CPU(struct rk_ich_state, rk_ich);
++
++int rk_ich_save(void)
++{
++	struct rk_ich_state *st = this_cpu_ptr(&rk_ich);
++	u32 vtr = read_gicreg(ICH_VTR_EL2);
++	unsigned int i;
++
++	st->hcr = read_gicreg(ICH_HCR_EL2);
++	if ((st->hcr & ICH_HCR_EN) || vtr_to_nr_pre_bits(vtr) < 5 ||
++	    vtr_to_nr_pre_bits(vtr) > 7 || (vtr & 31) > 15)
++		return -EBUSY;
++	st->sre = read_gicreg(ICC_SRE_EL2);
++	st->vmcr = read_gicreg(ICH_VMCR_EL2);
++	st->nlr = vtr_to_max_lr_idx(vtr) + 1;
++	st->nap = vtr_to_nr_apr_regs(vtr);
++	for (i = 0; i < st->nlr; i++)
++		st->lr[i] = __gic_v3_get_lr(i);
++	for (i = 0; i < st->nap; i++) {
++		st->ap0[i] = __vgic_v3_read_ap0rn(i);
++		st->ap1[i] = __vgic_v3_read_ap1rn(i);
++	}
++	return 0;
++}
++
++void rk_ich_restore(void)
++{
++	struct rk_ich_state *st = this_cpu_ptr(&rk_ich);
++	unsigned int i;
++
++	write_gicreg(0, ICH_HCR_EL2);
++	isb();
++	for (i = 0; i < st->nlr; i++)
++		__gic_v3_set_lr(st->lr[i], i);
++	for (i = 0; i < st->nap; i++) {
++		__vgic_v3_write_ap0rn(st->ap0[i], i);
++		__vgic_v3_write_ap1rn(st->ap1[i], i);
++	}
++	write_gicreg(st->vmcr, ICH_VMCR_EL2);
++	write_gicreg(st->sre, ICC_SRE_EL2);
++	write_gicreg(st->hcr, ICH_HCR_EL2);
++	isb();
++}
++
+ void __hyp_text __vgic_v3_init_lrs(void)
+ {
+ 	int max_lr_idx = vtr_to_max_lr_idx(read_gicreg(ICH_VTR_EL2));
+--- a/port/v/arm/mmu.c
++++ b/port/v/arm/mmu.c
+@@ -1377,7 +1377,7 @@
+ 	int ret;
+ 	bool write_fault, exec_fault, writable;
+ 	struct rk_ram *ram = memslot->rk_ram;
+-	unsigned long index;
++	struct page *page;
+ 	unsigned long mmu_seq;
+ 	gfn_t gfn = fault_ipa >> PAGE_SHIFT;
+ 	struct kvm *kvm = vcpu->kvm;
+@@ -1400,8 +1400,8 @@
+ 	if (!ram || ram->owner != kvm || hva < ram->start || hva >= ram->end ||
+ 	    READ_ONCE(ram->revoked))
+ 		return -EFAULT;
+-	index = (hva - ram->start) >> PAGE_SHIFT;
+-	if (index >= ram->count || PageHWPoison(ram->pages[index]))
++	page = rk_slot_page(memslot, gfn);
++	if (!page)
+ 		return -EFAULT;
+ 	writable = !(memslot->flags & KVM_MEM_READONLY);
+ 	if (write_fault && !writable)
+@@ -1415,7 +1415,7 @@
+ 
+ 	mmu_seq = READ_ONCE(kvm->mmu_notifier_seq);
+ 	smp_rmb();
+-	pfn = page_to_pfn(ram->pages[index]);
++	pfn = page_to_pfn(page);
+ 	if (logging_active) {
+ 		flags |= KVM_S2_FLAG_LOGGING_ACTIVE;
+ 
+--- a/port/v/arm/vgic/vgic-init.c
++++ b/port/v/arm/vgic/vgic-init.c
+@@ -493,6 +493,28 @@
+  * vgic_v2/v3_probe which registers the KVM_DEVICE that can be
+  * instantiated by a guest later on .
+  */
++static void rk_drop_vgic_devices(void)
++{
++	kvm_unregister_device_ops(KVM_DEV_TYPE_ARM_VGIC_ITS);
++	kvm_unregister_device_ops(KVM_DEV_TYPE_ARM_VGIC_V3);
++	if (static_branch_unlikely(&vgic_v3_cpuif_trap))
++		static_branch_disable(&vgic_v3_cpuif_trap);
++	static_branch_disable(&kvm_vgic_global_state.gicv3_cpuif);
++}
++
++static void rk_drop_maint_irq(void)
++{
++	synchronize_irq(kvm_vgic_global_state.maint_irq);
++	free_percpu_irq(kvm_vgic_global_state.maint_irq, kvm_get_running_vcpus());
++}
++
++void rk_vgic_exit(void)
++{
++	cpuhp_remove_state(CPUHP_AP_KVM_ARM_VGIC_INIT_STARTING);
++	rk_drop_maint_irq();
++	rk_drop_vgic_devices();
++}
++
+ extern int rk_gic_info(struct gic_kvm_info *info);
+ int kvm_vgic_hyp_init(void)
+ {
+@@ -504,6 +526,8 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (gic_kvm_info->type != GIC_V3 || gic_kvm_info->vcpu.start)
++		return -ENODEV;
+ 	if (!gic_kvm_info->maint_irq) {
+ 		kvm_err("No vgic maintenance irq\n");
+ 		return -ENXIO;
+@@ -534,7 +558,7 @@
+ 	if (ret) {
+ 		kvm_err("Cannot register interrupt %d\n",
+ 			kvm_vgic_global_state.maint_irq);
+-		return ret;
++		goto out_devices;
+ 	}
+ 
+ 	ret = cpuhp_setup_state(CPUHP_AP_KVM_ARM_VGIC_INIT_STARTING,
+@@ -549,7 +573,8 @@
+ 	return 0;
+ 
+ out_free_irq:
+-	free_percpu_irq(kvm_vgic_global_state.maint_irq,
+-			kvm_get_running_vcpus());
++	rk_drop_maint_irq();
++out_devices:
++	rk_drop_vgic_devices();
+ 	return ret;
+ }
+--- a/port/v/arm/vgic/vgic-kvm-device.c
++++ b/port/v/arm/vgic/vgic-kvm-device.c
+@@ -280,6 +280,8 @@
+ 		if (ret)
+ 			break;
+ 		ret = kvm_vgic_register_its_device();
++		if (ret)
++			kvm_unregister_device_ops(KVM_DEV_TYPE_ARM_VGIC_V3);
+ 		break;
+ 	}
+ 
+--- a/port/v/kvm_main.c
++++ b/port/v/kvm_main.c
+@@ -222,13 +222,14 @@
+ 			continue;
+ 
+ 		kvm_make_request(req, vcpu);
+-		cpu = vcpu->cpu;
+-
+ 		if (!(req & KVM_REQUEST_NO_WAKEUP) && kvm_vcpu_wake_up(vcpu))
+ 			continue;
+ 
+-		if (tmp != NULL && cpu != -1 && cpu != me &&
+-		    kvm_request_needs_ipi(vcpu, req))
++		if (!tmp || !kvm_request_needs_ipi(vcpu, req))
++			continue;
++		smp_rmb();
++		cpu = READ_ONCE(vcpu->cpu);
++		if ((unsigned int)cpu < nr_cpu_ids && cpu != me)
+ 			__cpumask_set_cpu(cpu, tmp);
+ 	}
+ 
+@@ -476,11 +477,13 @@
+ 	struct kvm_stat_data *stat_data;
+ 	struct kvm_stats_debugfs_item *p;
+ 
+-	if (!debugfs_initialized())
++	if (!debugfs_initialized() || IS_ERR_OR_NULL(kvm_debugfs_dir))
+ 		return 0;
+ 
+ 	snprintf(dir_name, sizeof(dir_name), "%d-%d", task_pid_nr(current), fd);
+ 	kvm->debugfs_dentry = debugfs_create_dir(dir_name, kvm_debugfs_dir);
++	if (IS_ERR_OR_NULL(kvm->debugfs_dentry))
++		return 0;
+ 
+ 	kvm->debugfs_stat_data = kcalloc(kvm_debugfs_num_entries,
+ 					 sizeof(*kvm->debugfs_stat_data),
+@@ -923,6 +926,13 @@
+ 		goto out_free;
+ 	memcpy(slots, __kvm_memslots(kvm, as_id), sizeof(struct kvm_memslots));
+ 
++	/* All fallible validation precedes publication of INVALID. On ARM
++	 * rk_bind checks VMA identity and the new range, without mapping it.
++	 * A concurrent close still revokes the shared backing permanently. */
++	r = kvm_arch_prepare_memory_region(kvm, &new, mem, change);
++	if (r)
++		goto out_slots;
++
+ 	if ((change == KVM_MR_DELETE) || (change == KVM_MR_MOVE)) {
+ 		slot = id_to_memslot(slots, id);
+ 		slot->flags |= KVM_MEMSLOT_INVALID;
+@@ -945,10 +955,6 @@
+ 		 */
+ 		slots = old_memslots;
+ 	}
+-
+-	r = kvm_arch_prepare_memory_region(kvm, &new, mem, change);
+-	if (r)
+-		goto out_slots;
+ 
+ 	/* actual memory is freed via old in kvm_free_memslot below */
+ 	if (change == KVM_MR_DELETE) {
+@@ -1241,232 +1247,22 @@
+ 	return gfn_to_hva_memslot_prot(slot, gfn, writable);
+ }
+ 
+-static inline int check_user_page_hwpoison(unsigned long addr)
+-{
+-	int rc, flags = FOLL_HWPOISON | FOLL_WRITE;
+-
+-	rc = get_user_pages(addr, 1, flags, NULL, NULL);
+-	return rc == -EHWPOISON;
+-}
+-
+-/*
+- * The fast path to get the writable pfn which will be stored in @pfn,
+- * true indicates success, otherwise false is returned.  It's also the
+- * only part that runs if we can are in atomic context.
+- */
+-static bool hva_to_pfn_fast(unsigned long addr, bool write_fault,
+-			    bool *writable, kvm_pfn_t *pfn)
+-{
+-	struct page *page[1];
+-	int npages;
+-
+-	/*
+-	 * Fast pin a writable pfn only if it is a write fault request
+-	 * or the caller allows to map a writable pfn for a read fault
+-	 * request.
+-	 */
+-	if (!(write_fault || writable))
+-		return false;
+-
+-	npages = __get_user_pages_fast(addr, 1, 1, page);
+-	if (npages == 1) {
+-		*pfn = page_to_pfn(page[0]);
+-
+-		if (writable)
+-			*writable = true;
+-		return true;
+-	}
+-
+-	return false;
+-}
+-
+-/*
+- * The slow path to get the pfn of the specified host virtual address,
+- * 1 indicates success, -errno is returned if error is detected.
+- */
+-static int hva_to_pfn_slow(unsigned long addr, bool *async, bool write_fault,
+-			   bool *writable, kvm_pfn_t *pfn)
+-{
+-	unsigned int flags = FOLL_HWPOISON;
+-	struct page *page;
+-	int npages = 0;
+-
+-	might_sleep();
+-
+-	if (writable)
+-		*writable = write_fault;
+-
+-	if (write_fault)
+-		flags |= FOLL_WRITE;
+-	if (async)
+-		flags |= FOLL_NOWAIT;
+-
+-	npages = get_user_pages_unlocked(addr, 1, &page, flags);
+-	if (npages != 1)
+-		return npages;
+-
+-	/* map read fault as writable if possible */
+-	if (unlikely(!write_fault) && writable) {
+-		struct page *wpage;
+-
+-		if (__get_user_pages_fast(addr, 1, 1, &wpage) == 1) {
+-			*writable = true;
+-			put_page(page);
+-			page = wpage;
+-		}
+-	}
+-	*pfn = page_to_pfn(page);
+-	return npages;
+-}
+-
+-static bool vma_is_valid(struct vm_area_struct *vma, bool write_fault)
+-{
+-	if (unlikely(!(vma->vm_flags & VM_READ)))
+-		return false;
+-
+-	if (write_fault && (unlikely(!(vma->vm_flags & VM_WRITE))))
+-		return false;
+-
+-	return true;
+-}
+-
+-static int hva_to_pfn_remapped(struct vm_area_struct *vma,
+-			       unsigned long addr, bool *async,
+-			       bool write_fault, bool *writable,
+-			       kvm_pfn_t *p_pfn)
+-{
+-	unsigned long pfn;
+-	int r;
+-
+-	r = follow_pfn(vma, addr, &pfn);
+-	if (r) {
+-		/*
+-		 * get_user_pages fails for VM_IO and VM_PFNMAP vmas and does
+-		 * not call the fault handler, so do it here.
+-		 */
+-		bool unlocked = false;
+-		r = fixup_user_fault(current, current->mm, addr,
+-				     (write_fault ? FAULT_FLAG_WRITE : 0),
+-				     &unlocked);
+-		if (unlocked)
+-			return -EAGAIN;
+-		if (r)
+-			return r;
+-
+-		r = follow_pfn(vma, addr, &pfn);
+-		if (r)
+-			return r;
+-
+-	}
+-
+-	if (writable)
+-		*writable = true;
+-
+-	/*
+-	 * Get a reference here because callers of *hva_to_pfn* and
+-	 * *gfn_to_pfn* ultimately call kvm_release_pfn_clean on the
+-	 * returned pfn.  This is only needed if the VMA has VM_MIXEDMAP
+-	 * set, but the kvm_get_pfn/kvm_release_pfn_clean pair will
+-	 * simply do nothing for reserved pfns.
+-	 *
+-	 * Whoever called remap_pfn_range is also going to call e.g.
+-	 * unmap_mapping_range before the underlying pages are freed,
+-	 * causing a call to our MMU notifier.
+-	 */ 
+-	kvm_get_pfn(pfn);
+-
+-	*p_pfn = pfn;
+-	return 0;
+-}
+-
+-/*
+- * Pin guest page in memory and return its pfn.
+- * @addr: host virtual address which maps memory to the guest
+- * @atomic: whether this function can sleep
+- * @async: whether this function need to wait IO complete if the
+- *         host page is not in the memory
+- * @write_fault: whether we should get a writable host page
+- * @writable: whether it allows to map a writable host page for !@write_fault
+- *
+- * The function will map a writable host page for these two cases:
+- * 1): @write_fault = true
+- * 2): @write_fault = false && @writable, @writable will tell the caller
+- *     whether the mapping is writable.
+- */
+-static kvm_pfn_t hva_to_pfn(unsigned long addr, bool atomic, bool *async,
+-			bool write_fault, bool *writable)
+-{
+-	struct vm_area_struct *vma;
+-	kvm_pfn_t pfn = 0;
+-	int npages, r;
+-
+-	/* we can do it either atomically or asynchronously, not both */
+-	BUG_ON(atomic && async);
+-
+-	if (hva_to_pfn_fast(addr, write_fault, writable, &pfn))
+-		return pfn;
+-
+-	if (atomic)
+-		return KVM_PFN_ERR_FAULT;
+-
+-	npages = hva_to_pfn_slow(addr, async, write_fault, writable, &pfn);
+-	if (npages == 1)
+-		return pfn;
+-
+-	down_read(&current->mm->mmap_sem);
+-	if (npages == -EHWPOISON ||
+-	      (!async && check_user_page_hwpoison(addr))) {
+-		pfn = KVM_PFN_ERR_HWPOISON;
+-		goto exit;
+-	}
+-
+-retry:
+-	vma = find_vma_intersection(current->mm, addr, addr + 1);
+-
+-	if (vma == NULL)
+-		pfn = KVM_PFN_ERR_FAULT;
+-	else if (vma->vm_flags & (VM_IO | VM_PFNMAP)) {
+-		r = hva_to_pfn_remapped(vma, addr, async, write_fault, writable, &pfn);
+-		if (r == -EAGAIN)
+-			goto retry;
+-		if (r < 0)
+-			pfn = KVM_PFN_ERR_FAULT;
+-	} else {
+-		if (async && vma_is_valid(vma, write_fault))
+-			*async = true;
+-		pfn = KVM_PFN_ERR_FAULT;
+-	}
+-exit:
+-	up_read(&current->mm->mmap_sem);
+-	return pfn;
+-}
+-
+ kvm_pfn_t __gfn_to_pfn_memslot(struct kvm_memory_slot *slot, gfn_t gfn,
+ 			       bool atomic, bool *async, bool write_fault,
+ 			       bool *writable)
+ {
+-	unsigned long addr = __gfn_to_hva_many(slot, gfn, NULL, write_fault);
+-
+-	if (addr == KVM_HVA_ERR_RO_BAD) {
+-		if (writable)
+-			*writable = false;
++	struct page *page = rk_slot_page(slot, gfn);
++
++	if (async)
++		*async = false;
++	if (writable)
++		*writable = page && !memslot_is_readonly(slot);
++	if (!page)
++		return KVM_PFN_NOSLOT;
++	if (write_fault && memslot_is_readonly(slot))
+ 		return KVM_PFN_ERR_RO_FAULT;
+-	}
+-
+-	if (kvm_is_error_hva(addr)) {
+-		if (writable)
+-			*writable = false;
+-		return KVM_PFN_NOSLOT;
+-	}
+-
+-	/* Do not map writable pfn in the readonly memslot. */
+-	if (writable && memslot_is_readonly(slot)) {
+-		*writable = false;
+-		writable = NULL;
+-	}
+-
+-	return hva_to_pfn(addr, atomic, async, write_fault,
+-			  writable);
++	get_page(page);
++	return page_to_pfn(page);
+ }
+ EXPORT_SYMBOL_GPL(__gfn_to_pfn_memslot);
+ 
+@@ -1517,17 +1313,17 @@
+ int gfn_to_page_many_atomic(struct kvm_memory_slot *slot, gfn_t gfn,
+ 			    struct page **pages, int nr_pages)
+ {
+-	unsigned long addr;
+-	gfn_t entry = 0;
+-
+-	addr = gfn_to_hva_many(slot, gfn, &entry);
+-	if (kvm_is_error_hva(addr))
+-		return -1;
+-
+-	if (entry < nr_pages)
+-		return 0;
+-
+-	return __get_user_pages_fast(addr, nr_pages, 1, pages);
++	int i;
++
++	if (nr_pages <= 0 || !slot || memslot_is_readonly(slot))
++		return -EINVAL;
++	for (i = 0; i < nr_pages; i++) {
++		pages[i] = rk_slot_page(slot, gfn + i);
++		if (!pages[i])
++			break;
++		get_page(pages[i]);
++	}
++	return i ? i : -EFAULT;
+ }
+ EXPORT_SYMBOL_GPL(gfn_to_page_many_atomic);
+ 
+@@ -1568,17 +1364,6 @@
+ 		kvm_release_pfn_clean(pfn);
+ }
+ 
+-static void kvm_cache_gfn_to_pfn(struct kvm_memory_slot *slot, gfn_t gfn,
+-				 struct gfn_to_pfn_cache *cache, u64 gen)
+-{
+-	kvm_release_pfn(cache->pfn, cache->dirty, cache);
+-
+-	cache->pfn = gfn_to_pfn_memslot(slot, gfn);
+-	cache->gfn = gfn;
+-	cache->dirty = false;
+-	cache->generation = gen;
+-}
+-
+ static int __kvm_map_gfn(struct kvm_memslots *slots, gfn_t gfn,
+ 			 struct kvm_host_map *map,
+ 			 struct gfn_to_pfn_cache *cache,
+@@ -1588,24 +1373,12 @@
+ 	void *hva = NULL;
+ 	struct page *page = KVM_UNMAPPED_PAGE;
+ 	struct kvm_memory_slot *slot = __gfn_to_memslot(slots, gfn);
+-	u64 gen = slots->generation;
+-
+-	if (!map)
++	/* A retained PFN cache cannot observe a VMA revocation. */
++	if (!map || !slot)
+ 		return -EINVAL;
+-
+-	if (cache) {
+-		if (!cache->pfn || cache->gfn != gfn ||
+-			cache->generation != gen) {
+-			if (atomic)
+-				return -EAGAIN;
+-			kvm_cache_gfn_to_pfn(slot, gfn, cache, gen);
+-		}
+-		pfn = cache->pfn;
+-	} else {
+-		if (atomic)
+-			return -EAGAIN;
+-		pfn = gfn_to_pfn_memslot(slot, gfn);
+-	}
++	if (cache || atomic)
++		return -EOPNOTSUPP;
++	pfn = gfn_to_pfn_memslot(slot, gfn);
+ 	if (is_error_noslot_pfn(pfn))
+ 		return -EINVAL;
+ 
+@@ -1774,191 +1547,178 @@
+ 		return len;
+ }
+ 
++/* The access lock drains software copies before rk_close unmaps S2.
++ * Hold it for at most one base page. No faults or sleeping under lock. */
++static int rk_copy(struct kvm_memory_slot *s, gfn_t gfn, void *data,
++		   int off, unsigned long len, bool write)
++{
++	struct page *page = rk_slot_page(s, gfn);
++	struct rk_ram *r;
++	unsigned long flags;
++	void *ptr;
++	int err = -EFAULT;
++
++	if (!page || off < 0 || off >= PAGE_SIZE || len > PAGE_SIZE - off ||
++	    (write && memslot_is_readonly(s)))
++		return -EFAULT;
++	r = s->rk_ram;
++	spin_lock_irqsave(&r->access, flags);
++	if (!r->revoked) {
++		ptr = page_address(page) + off;
++		if (write) {
++			memcpy(ptr, data, len);
++			mark_page_dirty_in_slot(s, gfn);
++		} else {
++			memcpy(data, ptr, len);
++		}
++		err = 0;
++	}
++	spin_unlock_irqrestore(&r->access, flags);
++	return err;
++}
++
+ static int __kvm_read_guest_page(struct kvm_memory_slot *slot, gfn_t gfn,
+ 				 void *data, int offset, int len)
+ {
+-	int r;
+-	unsigned long addr;
+-
+-	addr = gfn_to_hva_memslot_prot(slot, gfn, NULL);
+-	if (kvm_is_error_hva(addr))
+-		return -EFAULT;
+-	r = __copy_from_user(data, (void __user *)addr + offset, len);
+-	if (r)
+-		return -EFAULT;
+-	return 0;
++	return rk_copy(slot, gfn, (void *)data, offset, len, false);
+ }
+ 
+ int kvm_read_guest_page(struct kvm *kvm, gfn_t gfn, void *data, int offset,
+ 			int len)
+ {
++	int ret, idx = srcu_read_lock(&kvm->srcu);
+ 	struct kvm_memory_slot *slot = gfn_to_memslot(kvm, gfn);
+ 
+-	return __kvm_read_guest_page(slot, gfn, data, offset, len);
++	ret = __kvm_read_guest_page(slot, gfn, data, offset, len);
++	srcu_read_unlock(&kvm->srcu, idx);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(kvm_read_guest_page);
+ 
+ int kvm_vcpu_read_guest_page(struct kvm_vcpu *vcpu, gfn_t gfn, void *data,
+ 			     int offset, int len)
+ {
+-	struct kvm_memory_slot *slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
+-
+-	return __kvm_read_guest_page(slot, gfn, data, offset, len);
++	return kvm_read_guest_page(vcpu->kvm, gfn, data, offset, len);
+ }
+ EXPORT_SYMBOL_GPL(kvm_vcpu_read_guest_page);
+ 
+ int kvm_read_guest(struct kvm *kvm, gpa_t gpa, void *data, unsigned long len)
+ {
+-	gfn_t gfn = gpa >> PAGE_SHIFT;
+-	int seg;
+-	int offset = offset_in_page(gpa);
+-	int ret;
+-
+-	while ((seg = next_segment(len, offset)) != 0) {
+-		ret = kvm_read_guest_page(kvm, gfn, data, offset, seg);
+-		if (ret < 0)
+-			return ret;
+-		offset = 0;
++	struct kvm_memslots *slots;
++	int idx, ret = 0;
++
++	if (len && gpa + len - 1 < gpa)
++		return -EFAULT;
++	idx = srcu_read_lock(&kvm->srcu);
++	slots = kvm_memslots(kvm);
++	while (len) {
++		gfn_t gfn = gpa >> PAGE_SHIFT;
++		int offset = offset_in_page(gpa);
++		int seg = next_segment(len, offset);
++
++		ret = __kvm_read_guest_page(__gfn_to_memslot(slots, gfn),
++					    gfn, data, offset, seg);
++		if (ret)
++			break;
++		gpa += seg;
+ 		len -= seg;
+ 		data += seg;
+-		++gfn;
+-	}
+-	return 0;
++	}
++	srcu_read_unlock(&kvm->srcu, idx);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(kvm_read_guest);
+ 
+ int kvm_vcpu_read_guest(struct kvm_vcpu *vcpu, gpa_t gpa, void *data, unsigned long len)
+ {
++	return kvm_read_guest(vcpu->kvm, gpa, data, len);
++}
++EXPORT_SYMBOL_GPL(kvm_vcpu_read_guest);
++
++static int __kvm_read_guest_atomic(struct kvm_memory_slot *slot, gfn_t gfn,
++			           void *data, int offset, unsigned long len)
++{
++	return rk_copy(slot, gfn, (void *)data, offset, len, false);
++}
++
++int kvm_read_guest_atomic(struct kvm *kvm, gpa_t gpa, void *data,
++			  unsigned long len)
++{
+ 	gfn_t gfn = gpa >> PAGE_SHIFT;
+-	int seg;
++	int ret, idx = srcu_read_lock(&kvm->srcu);
++	struct kvm_memory_slot *slot = gfn_to_memslot(kvm, gfn);
+ 	int offset = offset_in_page(gpa);
+-	int ret;
+-
+-	while ((seg = next_segment(len, offset)) != 0) {
+-		ret = kvm_vcpu_read_guest_page(vcpu, gfn, data, offset, seg);
+-		if (ret < 0)
+-			return ret;
+-		offset = 0;
++
++	ret = __kvm_read_guest_atomic(slot, gfn, data, offset, len);
++	srcu_read_unlock(&kvm->srcu, idx);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(kvm_read_guest_atomic);
++
++int kvm_vcpu_read_guest_atomic(struct kvm_vcpu *vcpu, gpa_t gpa,
++			       void *data, unsigned long len)
++{
++	return kvm_read_guest_atomic(vcpu->kvm, gpa, data, len);
++}
++EXPORT_SYMBOL_GPL(kvm_vcpu_read_guest_atomic);
++
++static int __kvm_write_guest_page(struct kvm_memory_slot *memslot, gfn_t gfn,
++			          const void *data, int offset, int len)
++{
++	return rk_copy(memslot, gfn, (void *)data, offset, len, true);
++}
++
++int kvm_write_guest_page(struct kvm *kvm, gfn_t gfn,
++			 const void *data, int offset, int len)
++{
++	int ret, idx = srcu_read_lock(&kvm->srcu);
++	struct kvm_memory_slot *slot = gfn_to_memslot(kvm, gfn);
++
++	ret = __kvm_write_guest_page(slot, gfn, data, offset, len);
++	srcu_read_unlock(&kvm->srcu, idx);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(kvm_write_guest_page);
++
++int kvm_vcpu_write_guest_page(struct kvm_vcpu *vcpu, gfn_t gfn,
++			      const void *data, int offset, int len)
++{
++	return kvm_write_guest_page(vcpu->kvm, gfn, data, offset, len);
++}
++EXPORT_SYMBOL_GPL(kvm_vcpu_write_guest_page);
++
++int kvm_write_guest(struct kvm *kvm, gpa_t gpa, const void *data,
++		    unsigned long len)
++{
++	struct kvm_memslots *slots;
++	int idx, ret = 0;
++
++	if (len && gpa + len - 1 < gpa)
++		return -EFAULT;
++	idx = srcu_read_lock(&kvm->srcu);
++	slots = kvm_memslots(kvm);
++	while (len) {
++		gfn_t gfn = gpa >> PAGE_SHIFT;
++		int offset = offset_in_page(gpa);
++		int seg = next_segment(len, offset);
++
++		ret = __kvm_write_guest_page(__gfn_to_memslot(slots, gfn),
++					    gfn, data, offset, seg);
++		if (ret)
++			break;
++		gpa += seg;
+ 		len -= seg;
+ 		data += seg;
+-		++gfn;
+-	}
+-	return 0;
+-}
+-EXPORT_SYMBOL_GPL(kvm_vcpu_read_guest);
+-
+-static int __kvm_read_guest_atomic(struct kvm_memory_slot *slot, gfn_t gfn,
+-			           void *data, int offset, unsigned long len)
+-{
+-	int r;
+-	unsigned long addr;
+-
+-	addr = gfn_to_hva_memslot_prot(slot, gfn, NULL);
+-	if (kvm_is_error_hva(addr))
+-		return -EFAULT;
+-	pagefault_disable();
+-	r = __copy_from_user_inatomic(data, (void __user *)addr + offset, len);
+-	pagefault_enable();
+-	if (r)
+-		return -EFAULT;
+-	return 0;
+-}
+-
+-int kvm_read_guest_atomic(struct kvm *kvm, gpa_t gpa, void *data,
+-			  unsigned long len)
+-{
+-	gfn_t gfn = gpa >> PAGE_SHIFT;
+-	struct kvm_memory_slot *slot = gfn_to_memslot(kvm, gfn);
+-	int offset = offset_in_page(gpa);
+-
+-	return __kvm_read_guest_atomic(slot, gfn, data, offset, len);
+-}
+-EXPORT_SYMBOL_GPL(kvm_read_guest_atomic);
+-
+-int kvm_vcpu_read_guest_atomic(struct kvm_vcpu *vcpu, gpa_t gpa,
+-			       void *data, unsigned long len)
+-{
+-	gfn_t gfn = gpa >> PAGE_SHIFT;
+-	struct kvm_memory_slot *slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
+-	int offset = offset_in_page(gpa);
+-
+-	return __kvm_read_guest_atomic(slot, gfn, data, offset, len);
+-}
+-EXPORT_SYMBOL_GPL(kvm_vcpu_read_guest_atomic);
+-
+-static int __kvm_write_guest_page(struct kvm_memory_slot *memslot, gfn_t gfn,
+-			          const void *data, int offset, int len)
+-{
+-	int r;
+-	unsigned long addr;
+-
+-	addr = gfn_to_hva_memslot(memslot, gfn);
+-	if (kvm_is_error_hva(addr))
+-		return -EFAULT;
+-	r = __copy_to_user((void __user *)addr + offset, data, len);
+-	if (r)
+-		return -EFAULT;
+-	mark_page_dirty_in_slot(memslot, gfn);
+-	return 0;
+-}
+-
+-int kvm_write_guest_page(struct kvm *kvm, gfn_t gfn,
+-			 const void *data, int offset, int len)
+-{
+-	struct kvm_memory_slot *slot = gfn_to_memslot(kvm, gfn);
+-
+-	return __kvm_write_guest_page(slot, gfn, data, offset, len);
+-}
+-EXPORT_SYMBOL_GPL(kvm_write_guest_page);
+-
+-int kvm_vcpu_write_guest_page(struct kvm_vcpu *vcpu, gfn_t gfn,
+-			      const void *data, int offset, int len)
+-{
+-	struct kvm_memory_slot *slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
+-
+-	return __kvm_write_guest_page(slot, gfn, data, offset, len);
+-}
+-EXPORT_SYMBOL_GPL(kvm_vcpu_write_guest_page);
+-
+-int kvm_write_guest(struct kvm *kvm, gpa_t gpa, const void *data,
+-		    unsigned long len)
+-{
+-	gfn_t gfn = gpa >> PAGE_SHIFT;
+-	int seg;
+-	int offset = offset_in_page(gpa);
+-	int ret;
+-
+-	while ((seg = next_segment(len, offset)) != 0) {
+-		ret = kvm_write_guest_page(kvm, gfn, data, offset, seg);
+-		if (ret < 0)
+-			return ret;
+-		offset = 0;
+-		len -= seg;
+-		data += seg;
+-		++gfn;
+-	}
+-	return 0;
++	}
++	srcu_read_unlock(&kvm->srcu, idx);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(kvm_write_guest);
+ 
+ int kvm_vcpu_write_guest(struct kvm_vcpu *vcpu, gpa_t gpa, const void *data,
+ 		         unsigned long len)
+ {
+-	gfn_t gfn = gpa >> PAGE_SHIFT;
+-	int seg;
+-	int offset = offset_in_page(gpa);
+-	int ret;
+-
+-	while ((seg = next_segment(len, offset)) != 0) {
+-		ret = kvm_vcpu_write_guest_page(vcpu, gfn, data, offset, seg);
+-		if (ret < 0)
+-			return ret;
+-		offset = 0;
+-		len -= seg;
+-		data += seg;
+-		++gfn;
+-	}
+-	return 0;
++	return kvm_write_guest(vcpu->kvm, gpa, data, len);
+ }
+ EXPORT_SYMBOL_GPL(kvm_vcpu_write_guest);
+ 
+@@ -1972,6 +1732,8 @@
+ 	gfn_t nr_pages_needed = end_gfn - start_gfn + 1;
+ 	gfn_t nr_pages_avail;
+ 
++	if (!len || gpa + len - 1 < gpa)
++		return -EINVAL;
+ 	ghc->gpa = gpa;
+ 	ghc->generation = slots->generation;
+ 	ghc->len = len;
+@@ -2011,27 +1773,10 @@
+ 				  void *data, unsigned int offset,
+ 				  unsigned long len)
+ {
+-	struct kvm_memslots *slots = kvm_memslots(kvm);
+-	int r;
+-	gpa_t gpa = ghc->gpa + offset;
+-
+-	BUG_ON(len + offset > ghc->len);
+-
+-	if (slots->generation != ghc->generation)
+-		__kvm_gfn_to_hva_cache_init(slots, ghc, ghc->gpa, ghc->len);
+-
+-	if (kvm_is_error_hva(ghc->hva))
+-		return -EFAULT;
+-
+-	if (unlikely(!ghc->memslot))
+-		return kvm_write_guest(kvm, gpa, data, len);
+-
+-	r = __copy_to_user((void __user *)ghc->hva + offset, data, len);
+-	if (r)
+-		return -EFAULT;
+-	mark_page_dirty_in_slot(ghc->memslot, gpa >> PAGE_SHIFT);
+-
+-	return 0;
++	if (offset > ghc->len || len > ghc->len - offset ||
++	    ghc->gpa + offset < ghc->gpa)
++		return -EINVAL;
++	return kvm_write_guest(kvm, ghc->gpa + offset, data, len);
+ }
+ EXPORT_SYMBOL_GPL(kvm_write_guest_offset_cached);
+ 
+@@ -2045,25 +1790,9 @@
+ int kvm_read_guest_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ 			   void *data, unsigned long len)
+ {
+-	struct kvm_memslots *slots = kvm_memslots(kvm);
+-	int r;
+-
+-	BUG_ON(len > ghc->len);
+-
+-	if (slots->generation != ghc->generation)
+-		__kvm_gfn_to_hva_cache_init(slots, ghc, ghc->gpa, ghc->len);
+-
+-	if (kvm_is_error_hva(ghc->hva))
+-		return -EFAULT;
+-
+-	if (unlikely(!ghc->memslot))
+-		return kvm_read_guest(kvm, ghc->gpa, data, len);
+-
+-	r = __copy_from_user(data, (void __user *)ghc->hva, len);
+-	if (r)
+-		return -EFAULT;
+-
+-	return 0;
++	if (len > ghc->len)
++		return -EINVAL;
++	return kvm_read_guest(kvm, ghc->gpa, data, len);
+ }
+ EXPORT_SYMBOL_GPL(kvm_read_guest_cached);
+ 
+@@ -2188,7 +1917,7 @@
+ 		kvm_make_request(KVM_REQ_UNHALT, vcpu);
+ 		goto out;
+ 	}
+-	if (kvm_cpu_has_pending_timer(vcpu))
++	if (kvm_request_pending(vcpu) || kvm_cpu_has_pending_timer(vcpu))
+ 		goto out;
+ 	if (signal_pending(current))
+ 		goto out;
+@@ -2289,26 +2018,22 @@
+  */
+ void kvm_vcpu_kick(struct kvm_vcpu *vcpu)
+ {
+-	int me;
+-	int cpu = vcpu->cpu;
++	struct task_struct *runner;
++	struct pid *pid;
+ 
+ 	if (kvm_vcpu_wake_up(vcpu))
+ 		return;
+-
+-	me = get_cpu();
+-	if (cpu != me && (unsigned)cpu < nr_cpu_ids && cpu_online(cpu))
+-		if (kvm_arch_vcpu_should_kick(vcpu)) {
+-			struct task_struct *runner;
+-			struct pid *pid;
+-
+-			rcu_read_lock();
+-			pid = rcu_dereference(vcpu->pid);
+-			runner = pid ? pid_task(pid, PIDTYPE_PID) : NULL;
+-			if (runner)
+-				kick_process(runner);
+-			rcu_read_unlock();
+-		}
+-	put_cpu();
++	/* Observe the mode transition before considering CPU placement.
++	 * kick_process resolves task_cpu while preemption is disabled. A
++	 * stale vcpu->cpu value must not suppress a kick after migration. */
++	if (!kvm_arch_vcpu_should_kick(vcpu))
++		return;
++	rcu_read_lock();
++	pid = rcu_dereference(vcpu->pid);
++	runner = pid ? pid_task(pid, PIDTYPE_PID) : NULL;
++	if (runner)
++		kick_process(runner);
++	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL_GPL(kvm_vcpu_kick);
+ #endif /* !CONFIG_S390 */
+@@ -2517,7 +2242,7 @@
+ 	if (!kvm_arch_has_vcpu_debugfs())
+ 		return 0;
+ 
+-	if (!debugfs_initialized())
++	if (!debugfs_initialized() || IS_ERR_OR_NULL(kvm_debugfs_dir))
+ 		return 0;
+ 
+ 	snprintf(dir_name, sizeof(dir_name), "vcpu%d", vcpu->vcpu_id);
+@@ -2920,6 +2645,7 @@
+ }
+ 
+ static const struct file_operations kvm_device_fops = {
++	.owner = THIS_MODULE,
+ 	.unlocked_ioctl = kvm_device_ioctl,
+ 	.release = kvm_device_release,
+ 	KVM_COMPAT(kvm_device_ioctl),
+@@ -3364,6 +3090,17 @@
+ 	&kvm_chardev_ops,
+ };
+ 
++bool rk_cpu_failed(void)
++{
++	return atomic_read(&hardware_enable_failed) != 0;
++}
++
++void rk_cpu_lost(void)
++{
++	cpumask_clear_cpu(raw_smp_processor_id(), cpus_hardware_enabled);
++	atomic_inc(&hardware_enable_failed);
++}
++
+ static void hardware_enable_nolock(void *junk)
+ {
+ 	int cpu = raw_smp_processor_id();
+@@ -3377,8 +3114,7 @@
+ 	r = kvm_arch_hardware_enable();
+ 
+ 	if (r) {
+-		cpumask_clear_cpu(cpu, cpus_hardware_enabled);
+-		atomic_inc(&hardware_enable_failed);
++		rk_cpu_lost();
+ 		pr_info("kvm: enabling virtualization on CPU%d failed\n", cpu);
+ 	}
+ }
+@@ -3433,6 +3169,10 @@
+ 
+ 	raw_spin_lock(&kvm_count_lock);
+ 
++	if (kvm_usage_count && rk_cpu_failed()) {
++		raw_spin_unlock(&kvm_count_lock);
++		return -ENODEV;
++	}
+ 	kvm_usage_count++;
+ 	if (kvm_usage_count == 1) {
+ 		atomic_set(&hardware_enable_failed, 0);
+@@ -4019,6 +3759,8 @@
+ 	struct kvm_stats_debugfs_item *p;
+ 
+ 	kvm_debugfs_dir = debugfs_create_dir("kvm", NULL);
++	if (IS_ERR_OR_NULL(kvm_debugfs_dir))
++		return;
+ 
+ 	kvm_debugfs_num_entries = 0;
+ 	for (p = debugfs_entries; p->name; ++p, kvm_debugfs_num_entries++) {
+@@ -4080,9 +3822,10 @@
+ 		goto out_free_0a;
+ 
+ 	for_each_online_cpu(cpu) {
+-		smp_call_function_single(cpu,
+-				kvm_arch_check_processor_compat,
+-				&r, 1);
++		int err = smp_call_function_single(cpu,
++				kvm_arch_check_processor_compat, &r, 1);
++		if (err)
++			r = err;
+ 		if (r < 0)
+ 			goto out_free_1;
+ 	}
+@@ -4091,7 +3834,9 @@
+ 				      kvm_starting_cpu, kvm_dying_cpu);
+ 	if (r)
+ 		goto out_free_2;
+-	register_reboot_notifier(&kvm_reboot_notifier);
++	r = register_reboot_notifier(&kvm_reboot_notifier);
++	if (r)
++		goto out_hp;
+ 
+ 	/* A kmem cache lets us meet the alignment requirements of fx_save. */
+ 	if (!vcpu_align)
+@@ -4115,28 +3860,24 @@
+ 	kvm_vm_fops.owner = module;
+ 	kvm_vcpu_fops.owner = module;
+ 
++	r = kvm_vfio_ops_init();
++	if (r)
++		goto out_unreg;
++	register_syscore_ops(&kvm_syscore_ops);
++	kvm_init_debug();
+ 	r = misc_register(&kvm_dev);
+-	if (r) {
+-		pr_err("kvm: misc device register failed\n");
+-		goto out_unreg;
+-	}
+-
+-	register_syscore_ops(&kvm_syscore_ops);
+-
+-
+-	kvm_init_debug();
+-
+-	r = kvm_vfio_ops_init();
+-	WARN_ON(r);
+-
+-	return 0;
+-
++	if (!r)
++		return 0;
++	debugfs_remove_recursive(kvm_debugfs_dir);
++	unregister_syscore_ops(&kvm_syscore_ops);
++	kvm_vfio_ops_exit();
+ out_unreg:
+ 	kvm_async_pf_deinit();
+ out_free:
+ 	kmem_cache_destroy(kvm_vcpu_cache);
+ out_free_3:
+ 	unregister_reboot_notifier(&kvm_reboot_notifier);
++out_hp:
+ 	cpuhp_remove_state_nocalls(CPUHP_AP_KVM_STARTING);
+ out_free_2:
+ out_free_1:
+@@ -4154,19 +3895,21 @@
+ 
+ void kvm_exit(void)
+ {
++	/* Module references on all four fd types have drained by now. */
++	misc_deregister(&kvm_dev);
+ 	debugfs_remove_recursive(kvm_debugfs_dir);
+-	misc_deregister(&kvm_dev);
+-	kmem_cache_destroy(kvm_vcpu_cache);
++	unregister_syscore_ops(&kvm_syscore_ops);
++	kvm_vfio_ops_exit();
+ 	kvm_async_pf_deinit();
+-	unregister_syscore_ops(&kvm_syscore_ops);
+ 	unregister_reboot_notifier(&kvm_reboot_notifier);
+ 	cpuhp_remove_state_nocalls(CPUHP_AP_KVM_STARTING);
+ 	on_each_cpu(hardware_disable_nolock, NULL, 1);
+ 	kvm_arch_hardware_unsetup();
++	kvm_irqfd_exit();
+ 	kvm_arch_exit();
+-	kvm_irqfd_exit();
+ 	free_cpumask_var(cpus_hardware_enabled);
+-	kvm_vfio_ops_exit();
++	rcu_barrier();
++	kmem_cache_destroy(kvm_vcpu_cache);
+ }
+ EXPORT_SYMBOL_GPL(kvm_exit);
+ 

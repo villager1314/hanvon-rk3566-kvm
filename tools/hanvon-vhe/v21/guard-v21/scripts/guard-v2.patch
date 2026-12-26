@@ -1,0 +1,508 @@
+--- a/port/rk_ram.h
++++ b/port/rk_ram.h
+@@ -6,13 +6,16 @@
+ 	struct kvm *owner;
+ 	unsigned long start, end, count;
+ 	struct page **pages;
++	struct file *backing;
+ 	bool revoked;
+ };
+ int rk_bind(struct kvm *, struct kvm_memory_slot *);
+ void rk_put(struct rk_ram *);
++struct page *rk_resolve(struct rk_ram *, unsigned long, bool);
+ 
+ /* Called with a live memslot snapshot. HVA is only an immutable offset. */
+-static inline struct page *rk_slot_page(struct kvm_memory_slot *s, gfn_t gfn)
++static inline struct page *rk_slot_lookup(struct kvm_memory_slot *s, gfn_t gfn,
++					 bool sleepable)
+ {
+ 	struct rk_ram *r;
+ 	unsigned long base, offset;
+@@ -25,8 +28,12 @@
+ 		return NULL;
+ 	base = (s->userspace_addr - r->start) >> PAGE_SHIFT;
+ 	offset = gfn - s->base_gfn;
+-	if (base >= r->count || offset >= r->count - base ||
+-	    PageHWPoison(r->pages[base + offset]))
++	if (base >= r->count || offset >= r->count - base)
+ 		return NULL;
+-	return r->pages[base + offset];
++	return rk_resolve(r, base + offset, sleepable);
+ }
++
++static inline struct page *rk_slot_page(struct kvm_memory_slot *s, gfn_t gfn)
++{
++	return rk_slot_lookup(s, gfn, false);
++}
+--- a/port/rk_ram.inc
++++ b/port/rk_ram.inc
+@@ -1,7 +1,11 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ #include "rk_ram.h"
+-/* Global hard ceiling in addition to requiring a privileged VM owner. */
+-#define RK_LIMIT ((2UL << 30) >> PAGE_SHIFT)
++#include <linux/shmem_fs.h>
++/* Charge the full reservation before accepting it. No smaller pin cap. */
++#define RK_OBJECT_LIMIT ((3838UL << 20) >> PAGE_SHIFT)
++static unsigned long rk_budget_mib = 2048;
++module_param_named(budget_mib, rk_budget_mib, ulong, 0400);
++#define RK_LIMIT (((rk_budget_mib > 3966UL ? 3966UL : rk_budget_mib) << 20) >> PAGE_SHIFT)
+ static atomic_long_t rk_pages = ATOMIC_LONG_INIT(0);
+ 
+ static void rk_release(struct kref *ref)
+@@ -10,13 +14,62 @@
+ 	unsigned long i;
+ 
+ 	if (r->pages)
+-		for (i = 0; i < r->count && r->pages[i]; i++) {
+-			put_page(r->pages[i]);
++		for (i = 0; i < r->count; i++) {
++			if (r->pages[i])
++				put_page(r->pages[i]);
+ 			cond_resched();
+ 		}
++	if (r->backing)
++		fput(r->backing);
+ 	kvfree(r->pages);
+ 	atomic_long_sub(r->count, &rk_pages);
+ 	kfree(r);
++}
++
++/* Caller holds a VMA or memslot reference. Pages remain pinned until the
++ * last owner is gone. Never sleep while holding access or mmu_lock. */
++struct page *rk_resolve(struct rk_ram *r, unsigned long index, bool sleepable)
++{
++	struct page *page, *candidate;
++	unsigned long flags;
++
++	if (index >= r->count || READ_ONCE(r->revoked))
++		return NULL;
++	page = smp_load_acquire(&r->pages[index]);
++	if (page)
++		return PageHWPoison(page) ? NULL : page;
++	if (r->backing) {
++		/* Non-sleeping software readers may only use resident pages. */
++		if (!sleepable)
++			return NULL;
++		candidate = shmem_read_mapping_page_gfp(r->backing->f_mapping,
++				index, GFP_HIGHUSER | __GFP_NORETRY |
++				__GFP_NOWARN);
++		if (IS_ERR(candidate))
++			return NULL;
++		/* Guest stores bypass shmem's normal page_mkwrite path. */
++		if (!PageHWPoison(candidate))
++			set_page_dirty_lock(candidate);
++	} else {
++		candidate = alloc_page((sleepable ? GFP_HIGHUSER : GFP_NOWAIT) |
++				       __GFP_ZERO | __GFP_NORETRY | __GFP_NOWARN);
++		if (!candidate)
++			return NULL;
++	}
++	spin_lock_irqsave(&r->access, flags);
++	page = NULL;
++	if (!r->revoked) {
++		page = r->pages[index];
++		if (!page && !PageHWPoison(candidate)) {
++			page = candidate;
++			smp_store_release(&r->pages[index], page);
++			candidate = NULL;
++		}
++	}
++	spin_unlock_irqrestore(&r->access, flags);
++	if (candidate)
++		put_page(candidate);
++	return page && !PageHWPoison(page) ? page : NULL;
+ }
+ 
+ void rk_put(struct rk_ram *r)
+@@ -55,10 +108,11 @@
+ {
+ 	struct rk_ram *r = vmf->vma->vm_private_data;
+ 
+-	if (vmf->vma->vm_mm != r->owner->mm || READ_ONCE(r->revoked) ||
+-	    vmf->pgoff >= r->count || PageHWPoison(r->pages[vmf->pgoff]))
++	if (vmf->vma->vm_mm != r->owner->mm)
+ 		return VM_FAULT_SIGBUS;
+-	vmf->page = r->pages[vmf->pgoff];
++	vmf->page = rk_resolve(r, vmf->pgoff, true);
++	if (!vmf->page)
++		return VM_FAULT_SIGBUS;
+ 	get_page(vmf->page);
+ 	return 0;
+ }
+@@ -78,53 +132,114 @@
+ 	.split = rk_split, .mremap = rk_move,
+ };
+ 
+-static int rk_mmap(struct file *file, struct vm_area_struct *v)
+-{
+-	struct kvm *k = file->private_data;
+-	unsigned long n = vma_pages(v), i;
++static struct rk_ram *rk_create(struct kvm *k, unsigned long start,
++				unsigned long n)
++{
+ 	struct rk_ram *r;
+-	int err = -ENOMEM;
+-
+-	if (k->mm != current->mm || v->vm_mm != k->mm ||
+-	    !capable(CAP_SYS_RESOURCE))
+-		return -EPERM;
+-	if (!n || n > RK_LIMIT || v->vm_pgoff || !(v->vm_flags & VM_SHARED) ||
+-	    !(v->vm_flags & VM_WRITE) || !(v->vm_flags & VM_READ) ||
+-	    (v->vm_flags & VM_EXEC))
+-		return -EINVAL;
++
++	if (!n || n > RK_OBJECT_LIMIT)
++		return NULL;
+ 	r = kzalloc(sizeof(*r), GFP_KERNEL);
+ 	if (!r)
+-		return -ENOMEM;
++		return NULL;
+ 	kref_init(&r->refs);
+ 	spin_lock_init(&r->access);
+ 	r->owner = k;
+-	r->start = v->vm_start;
+-	r->end = v->vm_end;
++	r->start = start;
++	r->end = start + (n << PAGE_SHIFT);
+ 	r->count = n;
+ 	if (atomic_long_add_return(n, &rk_pages) > RK_LIMIT)
+ 		goto fail;
+ 	r->pages = kvcalloc(n, sizeof(*r->pages), GFP_KERNEL);
+ 	if (!r->pages)
+ 		goto fail;
+-	for (i = 0; i < n; i++) {
+-		if (fatal_signal_pending(current)) {
+-			err = -EINTR;
+-			goto fail;
+-		}
+-		r->pages[i] = alloc_page(GFP_HIGHUSER | __GFP_ZERO |
+-					 __GFP_NORETRY | __GFP_NOWARN);
+-		if (!r->pages[i])
+-			goto fail;
+-		cond_resched();
+-	}
++	return r;
++fail:
++	rk_put(r);
++	return NULL;
++}
++
++static int rk_mmap(struct file *file, struct vm_area_struct *v)
++{
++	struct kvm *k = file->private_data;
++	unsigned long n = vma_pages(v);
++	struct rk_ram *r;
++
++	if (k->mm != current->mm || v->vm_mm != k->mm ||
++	    !capable(CAP_SYS_RESOURCE))
++		return -EPERM;
++	if (!n || n > RK_OBJECT_LIMIT || v->vm_pgoff || !(v->vm_flags & VM_SHARED) ||
++	    !(v->vm_flags & VM_WRITE) || !(v->vm_flags & VM_READ) ||
++	    (v->vm_flags & VM_EXEC))
++		return -EINVAL;
++	r = rk_create(k, v->vm_start, n);
++	if (!r)
++		return -ENOMEM;
+ 	v->vm_flags &= ~VM_MAYEXEC;
+ 	v->vm_flags |= VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO;
+ 	v->vm_private_data = r;
+ 	v->vm_ops = &rk_ops;
+ 	return 0;
+-fail:
+-	rk_put(r);
+-	return err;
++}
++
++/* Opt-in file-object contract. No claim of generic HVA invalidation.
++ * The application must delete the slot before unmapping its VMA. */
++static bool rk_memfd;
++module_param_named(sealed_memfd, rk_memfd, bool, 0400);
++
++static int rk_bind_file(struct kvm *k, struct kvm_memory_slot *s,
++			struct vm_area_struct *v)
++{
++	struct file *f = v->vm_file, *ref;
++	struct inode *inode;
++	struct rk_ram *r = s->rk_ram;
++	const unsigned int required = F_SEAL_SEAL | F_SEAL_SHRINK |
++					F_SEAL_GROW | F_SEAL_FUTURE_WRITE;
++	unsigned int seals;
++	bool valid;
++
++	if (!rk_memfd || !capable(CAP_SYS_RESOURCE))
++		return -EOPNOTSUPP;
++	if (!f || !f->f_mapping || !(f->f_mode & FMODE_WRITE) ||
++	    v->vm_mm != k->mm || v->vm_start != s->userspace_addr ||
++	    v->vm_pgoff || vma_pages(v) != s->npages ||
++	    (v->vm_flags & (VM_READ | VM_WRITE | VM_SHARED | VM_EXEC |
++			    VM_IO | VM_PFNMAP)) != (VM_READ | VM_WRITE | VM_SHARED))
++		return -EINVAL;
++	/* shmem_mapping() isn't exported on #57. Never call the shmem
++	 * helper on an unverified mapping (its implementation BUG_ONs). */
++	ref = shmem_file_setup("rk-check", 0, 0);
++	if (IS_ERR(ref))
++		return PTR_ERR(ref);
++	valid = f->f_op == ref->f_op &&
++		f->f_mapping->a_ops == ref->f_mapping->a_ops;
++	fput(ref);
++	if (!valid)
++		return -EINVAL;
++	inode = file_inode(f);
++	if (!inode || inode != f->f_mapping->host || !S_ISREG(inode->i_mode))
++		return -EINVAL;
++	/* shmem_zero_setup uses S_PRIVATE, also used by other kernel
++	 * clients. Reject the entire class: MADV_REMOVE can punch holes
++	 * after mmap_sem is dropped, even while we hold a page ref. */
++	if (IS_PRIVATE(inode))
++		return -EOPNOTSUPP;
++	seals = READ_ONCE(SHMEM_I(inode)->seals);
++	if ((seals & required) != required || (seals & F_SEAL_WRITE) ||
++	    i_size_read(inode) != (loff_t)(v->vm_end - v->vm_start))
++		return -EPERM;
++	if (r)
++		return r->owner == k && r->backing == f &&
++			r->start == v->vm_start && r->end == v->vm_end &&
++			r->count == s->npages && !READ_ONCE(r->revoked) ?
++			0 : -EFAULT;
++	r = rk_create(k, v->vm_start, s->npages);
++	if (!r)
++		return -ENOMEM;
++	get_file(f);
++	r->backing = f;
++	s->rk_ram = r;
++	return 0;
+ }
+ 
+ /* Caller holds mmap_sem. A live slot owns an independent reference until
+@@ -135,9 +250,16 @@
+ 	struct vm_area_struct *v = find_vma(k->mm, a);
+ 	struct rk_ram *r;
+ 
+-	if (!v || v->vm_ops != &rk_ops || a < v->vm_start ||
+-	    !(v->vm_flags & VM_READ) || !(v->vm_flags & VM_WRITE) ||
++	/* find_vma may return the next mapping across a hole. */
++	if (!v || a < v->vm_start || a >= v->vm_end || !slot->npages ||
++	    (a & (PAGE_SIZE - 1)) || v->vm_mm != k->mm ||
++	    (v->vm_flags & VM_EXEC) ||
+ 	    slot->npages > ((v->vm_end - a) >> PAGE_SHIFT))
++		return -EINVAL;
++	if (v->vm_ops != &rk_ops)
++		return rk_bind_file(k, slot, v);
++	if (!v->vm_private_data ||
++	    !(v->vm_flags & VM_READ) || !(v->vm_flags & VM_WRITE))
+ 		return -EINVAL;
+ 	r = v->vm_private_data;
+ 	if (r->owner != k || r->start != v->vm_start || r->end != v->vm_end ||
+--- a/port/v/arm/mmu.c
++++ b/port/v/arm/mmu.c
+@@ -914,42 +914,13 @@
+ static void stage2_unmap_memslot(struct kvm *kvm,
+ 				 struct kvm_memory_slot *memslot)
+ {
+-	hva_t hva = memslot->userspace_addr;
+ 	phys_addr_t addr = memslot->base_gfn << PAGE_SHIFT;
+ 	phys_addr_t size = PAGE_SIZE * memslot->npages;
+-	hva_t reg_end = hva + size;
+-
+-	/*
+-	 * A memory region could potentially cover multiple VMAs, and any holes
+-	 * between them, so iterate over all of them to find out if we should
+-	 * unmap any of them.
+-	 *
+-	 *     +--------------------------------------------+
+-	 * +---------------+----------------+   +----------------+
+-	 * |   : VMA 1     |      VMA 2     |   |    VMA 3  :    |
+-	 * +---------------+----------------+   +----------------+
+-	 *     |               memory region                |
+-	 *     +--------------------------------------------+
+-	 */
+-	do {
+-		struct vm_area_struct *vma = find_vma(current->mm, hva);
+-		hva_t vm_start, vm_end;
+-
+-		if (!vma || vma->vm_start >= reg_end)
+-			break;
+-
+-		/*
+-		 * Take the intersection of this VMA with the memory region
+-		 */
+-		vm_start = max(hva, vma->vm_start);
+-		vm_end = min(reg_end, vma->vm_end);
+-
+-		if (!(vma->vm_flags & VM_PFNMAP)) {
+-			gpa_t gpa = addr + (vm_start - memslot->userspace_addr);
+-			unmap_stage2_range(kvm, gpa, vm_end - vm_start);
+-		}
+-		hva = vm_end;
+-	} while (hva < reg_end);
++
++	/* Both accepted backends own a whole RAM range. A recycled HVA
++	 * must not hide an old S2 mapping during invalidation. */
++	if (size && memslot->rk_ram)
++		unmap_stage2_range(kvm, addr, size);
+ }
+ 
+ /**
+@@ -966,7 +937,6 @@
+ 	int idx;
+ 
+ 	idx = srcu_read_lock(&kvm->srcu);
+-	down_read(&current->mm->mmap_sem);
+ 	spin_lock(&kvm->mmu_lock);
+ 
+ 	slots = kvm_memslots(kvm);
+@@ -974,7 +944,6 @@
+ 		stage2_unmap_memslot(kvm, memslot);
+ 
+ 	spin_unlock(&kvm->mmu_lock);
+-	up_read(&current->mm->mmap_sem);
+ 	srcu_read_unlock(&kvm->srcu, idx);
+ }
+ 
+@@ -1185,10 +1154,14 @@
+ 	return ret;
+ }
+ 
+-static bool kvm_is_write_fault(struct kvm_vcpu *vcpu)
+-{
++static bool kvm_is_write_fault(struct kvm_vcpu *vcpu,
++			       unsigned long fault_status)
++{
++	/* A translation miss on a stage-1 table walk needs a readable
++	 * descriptor, not permission to write a ROM. A real AF/DBM update
++	 * must fault again on a read-only PTE; never grant write here. */
+ 	if (kvm_vcpu_abt_iss1tw(vcpu))
+-		return true;
++		return fault_status == FSC_PERM;
+ 
+ 	if (kvm_vcpu_trap_is_iabt(vcpu))
+ 		return false;
+@@ -1387,7 +1360,7 @@
+ 	bool logging_active = memslot_is_logging(memslot);
+ 	unsigned long flags = 0;
+ 
+-	write_fault = kvm_is_write_fault(vcpu);
++	write_fault = kvm_is_write_fault(vcpu, fault_status);
+ 	exec_fault = kvm_vcpu_trap_is_exec_fault(vcpu);
+ 	VM_BUG_ON(write_fault && exec_fault);
+ 
+@@ -1400,11 +1373,11 @@
+ 	if (!ram || ram->owner != kvm || hva < ram->start || hva >= ram->end ||
+ 	    READ_ONCE(ram->revoked))
+ 		return -EFAULT;
+-	page = rk_slot_page(memslot, gfn);
+-	if (!page)
+-		return -EFAULT;
+ 	writable = !(memslot->flags & KVM_MEM_READONLY);
+ 	if (write_fault && !writable)
++		return -EFAULT;
++	page = rk_slot_lookup(memslot, gfn, true);
++	if (!page)
+ 		return -EFAULT;
+ 
+ 	/* We need minimum second+third level pages */
+@@ -1439,7 +1412,6 @@
+ 
+ 		if (writable) {
+ 			new_pte = kvm_s2pte_mkwrite(new_pte);
+-			/* Kernel-owned RAM is never written back as a file. */
+ 			mark_page_dirty(kvm, gfn);
+ 		}
+ 
+@@ -1571,7 +1543,17 @@
+ 		goto out_unlock;
+ 	}
+ 	hva = gfn_to_hva_memslot_prot(memslot, gfn, &writable);
+-	write_fault = kvm_is_write_fault(vcpu);
++	write_fault = kvm_is_write_fault(vcpu, fault_status);
++	if (kvm_vcpu_abt_iss1tw(vcpu) &&
++	    (kvm_is_error_hva(hva) || (write_fault && !writable))) {
++		/* Do not route table walks to device emulation. */
++		if (is_iabt)
++			kvm_inject_pabt(vcpu, kvm_vcpu_get_hfar(vcpu));
++		else
++			kvm_inject_dabt(vcpu, kvm_vcpu_get_hfar(vcpu));
++		ret = 1;
++		goto out_unlock;
++	}
+ 	if (kvm_is_error_hva(hva) || (write_fault && !writable)) {
+ 		if (is_iabt) {
+ 			/* Prefetch Abort on I/O address */
+--- a/port/v/kvm_main.c
++++ b/port/v/kvm_main.c
+@@ -1251,16 +1251,20 @@
+ 			       bool atomic, bool *async, bool write_fault,
+ 			       bool *writable)
+ {
+-	struct page *page = rk_slot_page(slot, gfn);
++	struct page *page;
+ 
+ 	if (async)
+ 		*async = false;
++	if (writable)
++		*writable = false;
++	if (slot && write_fault && memslot_is_readonly(slot))
++		return KVM_PFN_ERR_RO_FAULT;
++	page = rk_slot_lookup(slot, gfn, !atomic && !async &&
++			      !in_atomic() && !irqs_disabled());
+ 	if (writable)
+ 		*writable = page && !memslot_is_readonly(slot);
+ 	if (!page)
+ 		return KVM_PFN_NOSLOT;
+-	if (write_fault && memslot_is_readonly(slot))
+-		return KVM_PFN_ERR_RO_FAULT;
+ 	get_page(page);
+ 	return page_to_pfn(page);
+ }
+@@ -1550,16 +1554,19 @@
+ /* The access lock drains software copies before rk_close unmaps S2.
+  * Hold it for at most one base page. No faults or sleeping under lock. */
+ static int rk_copy(struct kvm_memory_slot *s, gfn_t gfn, void *data,
+-		   int off, unsigned long len, bool write)
+-{
+-	struct page *page = rk_slot_page(s, gfn);
++		   int off, unsigned long len, bool write, bool atomic)
++{
++	struct page *page;
+ 	struct rk_ram *r;
+ 	unsigned long flags;
+ 	void *ptr;
+ 	int err = -EFAULT;
+ 
+-	if (!page || off < 0 || off >= PAGE_SIZE || len > PAGE_SIZE - off ||
++	if (!s || off < 0 || off >= PAGE_SIZE || len > PAGE_SIZE - off ||
+ 	    (write && memslot_is_readonly(s)))
++		return -EFAULT;
++	page = rk_slot_lookup(s, gfn, !atomic && !in_atomic() && !irqs_disabled());
++	if (!page)
+ 		return -EFAULT;
+ 	r = s->rk_ram;
+ 	spin_lock_irqsave(&r->access, flags);
+@@ -1580,7 +1587,7 @@
+ static int __kvm_read_guest_page(struct kvm_memory_slot *slot, gfn_t gfn,
+ 				 void *data, int offset, int len)
+ {
+-	return rk_copy(slot, gfn, (void *)data, offset, len, false);
++	return rk_copy(slot, gfn, (void *)data, offset, len, false, false);
+ }
+ 
+ int kvm_read_guest_page(struct kvm *kvm, gfn_t gfn, void *data, int offset,
+@@ -1638,7 +1645,7 @@
+ static int __kvm_read_guest_atomic(struct kvm_memory_slot *slot, gfn_t gfn,
+ 			           void *data, int offset, unsigned long len)
+ {
+-	return rk_copy(slot, gfn, (void *)data, offset, len, false);
++	return rk_copy(slot, gfn, (void *)data, offset, len, false, true);
+ }
+ 
+ int kvm_read_guest_atomic(struct kvm *kvm, gpa_t gpa, void *data,
+@@ -1665,7 +1672,7 @@
+ static int __kvm_write_guest_page(struct kvm_memory_slot *memslot, gfn_t gfn,
+ 			          const void *data, int offset, int len)
+ {
+-	return rk_copy(memslot, gfn, (void *)data, offset, len, true);
++	return rk_copy(memslot, gfn, (void *)data, offset, len, true, false);
+ }
+ 
+ int kvm_write_guest_page(struct kvm *kvm, gfn_t gfn,
